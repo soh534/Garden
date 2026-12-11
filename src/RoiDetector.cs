@@ -19,7 +19,7 @@ namespace Garden
             public List<ReadArea> readAreas { get; set; } = new();
             public bool fixedLocation { get; set; } = false;
             // per-ROI override for animated/decorated icons whose present-score
-            // wobbles above the global threshold (gardenlisticon: present =
+            // wobbles above the global threshold (one measured icon: present =
             // 0.0007-0.0103, absent >= 0.20). null = global TemplateThreshold.
             public double? threshold { get; set; }
 
@@ -234,8 +234,8 @@ namespace Garden
         //
         // Sized for ~5 weeks at the observed ~20KB/h. The old 64KB cap held only
         // ~6h, which repeatedly rotated away the ONSET of a failure before anyone
-        // could read it: on 08-17 the start of the gardenlisticon outage was
-        // already gone by the time we looked, and a chronic login-OCR flake was
+        // could read it: the start of one multi-hour detection outage was
+        // already gone by the time we looked, and a chronic OCR flake was
         // invisible in the window entirely. 16MB of text against the video ring's
         // 480MB is the right balance -- the text log IS the decision trail.
         private readonly object _detLogLock = new();
@@ -329,7 +329,7 @@ namespace Garden
                     // Observed 08-17 21:07: a leftover `tail -f` had followed the log
                     // through an earlier rotation and pinned .old, so File.Move could
                     // not overwrite it. The recorder went dark for 28 minutes while
-                    // the bot completed four account visits, none of them logged.
+                    // the bot went on working, none of it logged.
                     // Plenty of things hold these files briefly -- OneDrive sync, AV,
                     // an editor, a human tailing the log -- so this path must degrade
                     // to "the log grows past its cap", never to "logging stops".

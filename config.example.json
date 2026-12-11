@@ -1,0 +1,9 @@
+{
+    "scale": 1.0,
+    "windowPositions": {
+        "topLeft": { "x": 50, "y": 50 },
+        "spacing": 50
+    },
+    "ocr": { "lang": "jpn" },
+    "bot": { "autoStart": false }
+}

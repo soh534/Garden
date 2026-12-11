@@ -51,6 +51,36 @@ cd src
 dotnet run
 ```
 
+### Quick start
+
+Garden keeps the engine and your automation apart: the engine is this repo, and
+everything specific to what you automate lives in one data folder
+(`GARDEN_DATA`):
+
+```
+GARDEN_DATA/
+  gardenbot.lua          your script -- the engine loads this exact file name
+  rois/                  ROI templates (.png) + roi_metadata.json
+  actions/               recorded touch actions (.json)
+  images/                screenshots, the video ring, OCR debug crops
+```
+
+Only `gardenbot.lua` has to exist; the engine creates the folders as you
+record. To try it:
+
+1. Copy [`example/`](example/) somewhere and answer `setup.ps1`'s
+   `GARDEN_DATA` prompt with that copy.
+2. Connect the phone and run `dotnet run` from `src`. Two windows open: the
+   scrcpy mirror and the capture window.
+3. Type `roi record target`, drag a box around something on the capture
+   window, then click the point inside it that should be tapped.
+4. Type `action record tap`, click once in the mirror window, then type
+   `action stop`.
+5. Type `bot start`. Whenever `target` is on screen, the bot taps it.
+
+From there, grow the script: more ROIs, more actions, and the bindings under
+[Scripting](#scripting).
+
 Offline harnesses run the live pipelines on saved images and exit, with no phone
 or console (their debug output goes to a temp folder, never the live recorder):
 
@@ -61,7 +91,8 @@ Garden.exe --find-all <roi> <png|dir>    # every match of an ROI per frame, with
 
 Environment variables:
 
-- `GARDEN_DATA` — directory holding your ROIs, actions, and Lua script
+- `GARDEN_DATA` — your data folder: `gardenbot.lua`, ROIs, actions (see
+  [Quick start](#quick-start))
 - `TESSDATA_PREFIX` — directory holding `tessdata/` (`jpn` and `eng` are used)
 - `GARDEN_STATE_DIR` *(optional)* — where runtime state lives (`state.json`,
   the detection log). Unset, it sits next to the script. Point it at a synced
@@ -83,23 +114,25 @@ CRLF + ASCII on purpose (`.gitattributes` pins `*.bat`): bare-LF lines make
 
 ### config.json
 
-Shipped next to the executable (`../config.json`, linked into the build):
+Optional, and yours: `config.json` in the repo root is git-ignored and copied
+next to the executable when it exists. Without it every key takes its default.
+To change one, copy `config.example.json` to `config.json` and edit:
 
 ```json
 {
-    "scale": 1.75,
+    "scale": 1.0,
     "windowPositions": { "topLeft": { "x": 50, "y": 50 }, "spacing": 50 },
     "ocr": { "lang": "jpn" },
-    "bot": { "autoStart": true }
+    "bot": { "autoStart": false }
 }
 ```
 
-| Key | Meaning |
-|-----|---------|
-| `scale` | scrcpy window scale |
-| `windowPositions` | where the scrcpy and capture windows are placed |
-| `ocr.lang` | default Tesseract language for read-areas that don't name their own |
-| `bot.autoStart` | arm the bot on launch, exactly as `bot start` would — set `false` for a recording session |
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `scale` | `1.0` | scrcpy window scale |
+| `windowPositions` | none | where the scrcpy and capture windows are placed |
+| `ocr.lang` | `jpn` | default Tesseract language for read-areas that don't name their own |
+| `bot.autoStart` | `false` | arm the bot on launch, exactly as `bot start` would — leave `false` for a recording session |
 
 ## Interactive commands
 

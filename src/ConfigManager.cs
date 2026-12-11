@@ -42,8 +42,15 @@ namespace Garden
             }
         }
 
+        // config.json holds one machine's own settings. Every key has a default,
+        // so the file is optional: without it the defaults above apply.
         public ConfigManager(string configPath)
         {
+            if (!File.Exists(configPath))
+            {
+                _config = new Config();
+                return;
+            }
             string jsonString = File.ReadAllText(configPath);
             Config? config = JsonSerializer.Deserialize<Config>(jsonString);
             Debug.Assert(config != null);

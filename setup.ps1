@@ -35,7 +35,7 @@ refreshenv
 
 # 6. GARDEN_DATA
 if (-not $env:GARDEN_DATA) {
-    $gardenData = Read-Host "Enter the full path to your GardenData directory"
+    $gardenData = Read-Host "Enter the full path to your data folder (GARDEN_DATA) -- a copy of example\ is a working start"
     [System.Environment]::SetEnvironmentVariable("GARDEN_DATA", $gardenData, "User")
     $env:GARDEN_DATA = $gardenData
     Write-Host "GARDEN_DATA set."
