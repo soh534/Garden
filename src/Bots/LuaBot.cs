@@ -55,7 +55,9 @@ namespace Garden.Bots
                 Logger.Warn($"stdlib.lua not found at {stdlibPath}; stdlib combinators unavailable");
             }
 
-            _lua.DoFile(scriptPath);
+            // a script that is refused or does not compile leaves the engine up with
+            // no bot; the next save of the file is tried (see LoadScript)
+            _reloadPending = !LoadScript();
 
             _watcher = new FileSystemWatcher(Path.GetDirectoryName(scriptPath)!, Path.GetFileName(scriptPath))
             {
@@ -68,6 +70,9 @@ namespace Garden.Bots
         }
 
         private readonly string _scriptPath;
+        private LuaFunction? _main;       // the loaded script's main(); null until a script has loaded
+        private string? _failedText;      // the file content that last failed to load: judged once, not again
+        private string? _lastIoProblem;   // said once while the file cannot be read
         private volatile bool _enabled = false;
         private volatile bool _reloadPending = false;
         private volatile string? _pendingEval = null;
@@ -285,20 +290,71 @@ namespace Garden.Bots
 
         private LuaTable NewTable() => (LuaTable)_lua.DoString("return {}")[0];
 
-        private void ReloadScript()
+        // The one place the script file becomes running code: at start and on every
+        // save. The text that is checked is the text that is run. A file that is
+        // refused (ScriptCheck) or does not compile changes nothing -- whatever was
+        // loaded before keeps running -- and that same content is not judged again.
+        private bool LoadScript()
         {
+            string text;
             try
             {
-                _lua.DoFile(_scriptPath);
-                _reloadPending = false;
-                Console.WriteLine("[LuaBot] gardenbot.lua reloaded.");
-                _roiDetector.LogEvent("(engine) gardenbot.lua reloaded");
+                text = File.ReadAllText(_scriptPath);
+                _lastIoProblem = null;
+            }
+            catch (IOException ex)
+            {
+                // mid-save, or gone: tried again on the next pass, said once
+                if (ex.Message != _lastIoProblem)
+                {
+                    _lastIoProblem = ex.Message;
+                    Logger.Error($"Script not readable: {ex.Message}");
+                    _roiDetector.LogEvent($"(engine) SCRIPT NOT READABLE: {ex.Message}");
+                }
+                return false;
+            }
+            if (text == _failedText) { return false; }
+
+            List<string> problems = ScriptCheck.Problems(text);
+            if (problems.Count > 0)
+            {
+                _failedText = text;
+                foreach (string problem in problems)
+                {
+                    Console.WriteLine($"[LuaBot] script refused -- {problem}");
+                    _roiDetector.LogEvent($"(engine) SCRIPT REFUSED: {problem}");
+                }
+                return false;
+            }
+
+            try
+            {
+                _lua.DoString(text, "@" + _scriptPath);   // "@": errors name the file and line, as DoFile's do
             }
             catch (Exception ex)
             {
-                Logger.Error($"Reload failed: {ex.Message}");
+                _failedText = text;
+                Logger.Error($"Script load failed: {ex.Message}");
                 _roiDetector.LogEvent($"(engine) RELOAD FAILED: {ex.Message}");
+                return false;
             }
+
+            _failedText = null;
+            _main = _lua["main"] as LuaFunction;
+            if (_main == null)
+            {
+                Logger.Error("gardenbot.lua does not define a main() function");
+                _roiDetector.LogEvent("(engine) script has no main() -- nothing to run");
+            }
+            return true;
+        }
+
+        private void ReloadScript()
+        {
+            if (!LoadScript()) { return; }   // stays pending: the file's next content is tried
+            _reloadPending = false;
+            Console.WriteLine("[LuaBot] gardenbot.lua reloaded.");
+            _roiDetector.LogEvent("(engine) gardenbot.lua reloaded");
         }
 
         // { {x=, y=, score=, clickX=, clickY=, read={area=text}}, ... } top to bottom
@@ -411,21 +467,9 @@ namespace Garden.Bots
         public void Run(CancellationToken token)
         {
             _token = token;
-            var main = _lua["main"] as LuaFunction;
-            if (main == null)
-            {
-                Logger.Error("gardenbot.lua does not define a main() function");
-                return;
-            }
-
             while (!token.IsCancellationRequested)
             {
-                if (_reloadPending)
-                {
-                    ReloadScript();
-                    main = _lua["main"] as LuaFunction;
-                    if (main == null) { Logger.Error("No main() after reload"); Thread.Sleep(500); continue; }
-                }
+                if (_reloadPending) { ReloadScript(); }
                 var evalCode = Interlocked.Exchange(ref _pendingEval, null);
                 if (evalCode != null) { RunEval(evalCode); }
                 if (!_enabled) { Thread.Sleep(100); continue; }
@@ -443,8 +487,9 @@ namespace Garden.Bots
                     continue;
                 }
                 if (_held) { _held = false; _roiDetector.LogEvent("(engine) RESUMED"); }
+                if (_main == null) { Thread.Sleep(500); continue; }   // no script loaded yet; LoadScript said why
                 _pollDepth = 0;   // a pass that unwound mid-poll (stop, error) can't leave it stuck
-                try { main!.Call(); }
+                try { _main.Call(); }
                 catch (Exception ex)
                 {
                     if (HasInChain<OperationCanceledException>(ex)) { break; }

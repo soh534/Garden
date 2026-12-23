@@ -219,15 +219,30 @@ primitives above. Action names are parameters, never assumptions:
 |----------|-------------|
 | `doIf(roi, action, ms)` → bool | If the ROI is visible: replay action at it, wait, return true |
 | `repeatUntilVisible(action, roi, tries, ms)` | Repeat an action until a target ROI appears (capped) |
-| `drainWhileVisible(roi, action, ms)` | Repeat an action while an ROI remains visible |
+| `drainWhileVisible(roi, action, ms, tries)` → bool | Repeat an action while an ROI remains visible, up to `tries` times (default 20); false, with a log line, if it is still there |
 | `waitUntil(ms, fn)` | Poll `fn` until it returns non-nil, up to `ms` of real time; nil on timeout. `bot pause` never lands inside one |
 
 The script hot-reloads — edits are picked up live without restarting (note:
 script-local variables re-initialize on every reload). `roi_metadata.json`
 hot-reloads too, so thresholds, read-areas and languages take effect on the
 running engine. Both `quit` and `bot stop` cleanly unwind `main()` even from
-inside a `while` loop (via a cancellation exception threaded through the
-bindings).
+inside a loop (via a cancellation exception threaded through the bindings).
+
+### Loops must end
+
+The engine never cuts a script off, so a script must not be able to run forever.
+This is checked when the script is loaded, before any of it runs:
+
+- `while`, `repeat` and `goto` are refused. Write a loop with a count:
+  `for round = 1, 20 do ... end`, with `break` for the normal way out.
+- `for ... in` is accepted only over `pairs()` and `ipairs()`.
+- Functions that call each other in a circle are refused.
+
+Every wait already has a maximum, so what is left can only run as long as it
+says. A refused script changes nothing: the engine prints each line and reason,
+and keeps running the last version that loaded. The check guards against
+accidents (a screen that never changes); it does not stop a count that is huge
+on purpose, or a circle that goes through a table of functions.
 
 ## State persistence
 

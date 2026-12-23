@@ -1,6 +1,6 @@
 -- Garden stdlib: generic combinators over the engine primitives.
 -- Loaded before the user script. Everything here is pure composition of
--- roiVisible / queueAction / queueActionAt / waitMs — no engine state,
+-- roiVisible / queueAction / queueActionAt / waitMs / log — no engine state,
 -- no references to any user-recorded action or ROI names. The user script
 -- binds conveniences to its own recorded data, e.g.:
 --     function clickIf(name, ms) return doIf(name, "click", ms) end
@@ -25,13 +25,19 @@ function repeatUntilVisible(actionName, targetRoi, tries, ms)
     return false
 end
 
--- While roiName stays visible: replay actionName at it, wait.
--- Unbounded, matching the existing `while roiVisible(x) do ... end` semantics.
-function drainWhileVisible(roiName, actionName, ms)
-    while roiVisible(roiName) do
+-- While roiName stays visible: replay actionName at it, wait -- up to tries
+-- times. Returns true as soon as it is gone. If it is still being answered
+-- after the last try, says so in the log and returns false.
+function drainWhileVisible(roiName, actionName, ms, tries)
+    for i = 1, (tries or 20) do
+        if not roiVisible(roiName) then
+            return true
+        end
         queueActionAt(actionName, roiName)
         waitMs(ms or 3000)
     end
+    log("drainWhileVisible: stopped at " .. (tries or 20) .. " tries on " .. roiName)
+    return false
 end
 
 -- Poll fn until it returns non-nil, for up to ms of REAL time. A timed poll
