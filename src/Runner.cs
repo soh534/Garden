@@ -34,7 +34,6 @@ namespace Garden
             string imageSavePath  = Path.Combine(dataRoot, "images");
             string actionSavePath = Path.Combine(dataRoot, "actions");
             string roiSavePath    = Path.Combine(dataRoot, "rois");
-            string luaScriptPath  = Path.Combine(dataRoot, "gardenbot.lua");
 
             if (!ScrcpyManager.IsAvailable())
             {
@@ -89,7 +88,7 @@ namespace Garden
             RoiRecorder roiRecorder = new(roiSavePath, imageSavePath);
             RoiDetector roiDetector = new(roiSavePath, imageSavePath, configManager.OcrLang);
 
-            LuaBot bot = new(luaScriptPath, roiDetector, actionPlayer);
+            LuaBot bot = new(dataRoot, roiDetector, actionPlayer);
             FrameManager ssManager = new(imageSavePath, bot, mouseRecorder, actionPlayer, roiRecorder, roiDetector, windowPosManager, scrcpyManager, gardenServer);
 
             // Same as typing `bot start`: the flag is read by the bot loop, which

@@ -59,26 +59,33 @@ everything specific to what you automate lives in one data folder
 
 ```
 GARDEN_DATA/
-  gardenbot.lua          your script -- the engine loads this exact file name
+  phone/phone.lua        the phone script: the lock screen, the home screen, opening an app
+  watch/watch.lua        a script: one app's work (any folder holding a Lua file of its own name)
   rois/                  ROI templates (.png) + roi_metadata.json
   actions/               recorded touch actions (.json)
   images/                screenshots, the video ring, OCR debug crops
 ```
 
-Only `gardenbot.lua` has to exist; the engine creates the folders as you
-record. To try it:
+A **script** is a folder holding a Lua file of its own name; adding the folder
+is the whole deployment. The engine creates the other folders as you record.
+To try it:
 
 1. Copy [`example/`](example/) somewhere and answer `setup.ps1`'s
    `GARDEN_DATA` prompt with that copy.
 2. Connect the phone and run `dotnet run` from `src`. Two windows open: the
    scrcpy mirror and the capture window.
-3. Type `roi record target`, drag a box around something on the capture
-   window, then click the point inside it that should be tapped.
+3. With the phone on its home screen, type `roi record home` and drag a box
+   around something that is only there. Then `roi record watch`: a box around
+   the icon of the app to automate, and a click on the icon.
 4. Type `action record tap`, click once in the mirror window, then type
    `action stop`.
-5. Type `bot start`. Whenever `target` is on screen, the bot taps it.
+5. Open the app by hand, type `roi record target`, drag a box around something
+   in it, then click the point inside it that should be tapped.
+6. Type `bot start`. The bot goes to the home screen, opens the app, taps
+   `target` whenever it is on screen for a minute, goes back to the home
+   screen, and starts over.
 
-From there, grow the script: more ROIs, more actions, and the bindings under
+From there, grow the scripts: more ROIs, more actions, and the bindings under
 [Scripting](#scripting).
 
 Offline harnesses run the live pipelines on saved images and exit, with no phone
@@ -91,11 +98,11 @@ Garden.exe --find-all <roi> <png|dir>    # every match of an ROI per frame, with
 
 Environment variables:
 
-- `GARDEN_DATA` — your data folder: `gardenbot.lua`, ROIs, actions (see
+- `GARDEN_DATA` — your data folder: the scripts, ROIs, actions (see
   [Quick start](#quick-start))
 - `TESSDATA_PREFIX` — directory holding `tessdata/` (`jpn` and `eng` are used)
-- `GARDEN_STATE_DIR` *(optional)* — where runtime state lives (`state.json`,
-  `tasks.json`, the detection log). Unset, it sits next to the script. Point it at a synced
+- `GARDEN_STATE_DIR` *(optional)* — where runtime state lives (each script's
+  `<script>/state.json`, `tasks.json`, the detection log). Unset, it is the data folder. Point it at a synced
   folder (e.g. OneDrive) to share bot state between machines — data is
   durable and versioned; state is mutable runtime memory.
 
@@ -162,12 +169,13 @@ Typed into the console while running:
 | `action list` | List all actions |
 | `action remove <name>` | Delete an action |
 | `image save <file.png>` | Save a screenshot of the current frame |
-| `lua <code>` | Run Lua against the live bot state (REPL; runs on the bot thread) |
+| `script` / `script use <name>` | List the scripts / choose the working script, the one `lua` runs in (at first: the first by name) |
+| `lua <code>` | Run Lua in the working script's live state (REPL; runs on the bot thread, between tasks) |
 | `abort` | Cancel a running `lua` eval |
 | `scan on` / `scan off` | Toggle the background detection scan / overlay (default off) |
 | `bot start` / `bot stop` | Start/stop bot automation |
 | `bot pause` / `bot resume` | Hold at the next relative wait -- mid-script, Lua stack intact -- and continue from that exact statement. Never lands mid-action or inside a `waitUntil` poll; absolute time (schedule, `os.time()`) keeps running |
-| `tasks` | Show the tasks the script has issued: when each is due and how long it is expected to take |
+| `tasks` | Show the tasks the scripts have issued: when each is due and how long it is expected to take |
 | `help` | Show command help |
 | `quit` | Exit |
 
@@ -210,9 +218,9 @@ Inside a task, a typical script is a cascade of independent
 `if roiVisible(...)` checks, each acting on what the screen shows now — so the
 work can pick up from any state. No state machine required.
 
-**How the engine picks.** It asks `tasks()` for the list before every pick and
-never keeps it, so the list is always what the clock and the script's saved
-facts say right now.
+**How the engine picks.** It asks every script's `tasks()` for its list before
+every pick and never keeps it, so the lists are always what the clock and the
+scripts' saved facts say right now.
 
 - A task whose time has come goes first, the earliest time first. If another
   task is running it starts when that one ends — late, but nothing is ended to
@@ -222,9 +230,40 @@ facts say right now.
   10 runs, kept in `tasks.json` in the state folder. A task that has never run
   has no figure yet, so its first run is the measurement.
 - A task that failed is still in the list, so it is started again. After 3
-  failures in a row nothing starts for 16 minutes, and the video of the attempt
-  is kept (`video_ring/saved/<time>_task_failed/`). Saving the script file ends
-  the rest.
+  failures in a row nothing of that script starts for 16 minutes, and the video
+  of the attempt is kept (`video_ring/saved/<time>_task_failed/`). Other
+  scripts' tasks go on. Saving the script file ends its rest.
+
+**Several scripts, one phone.** Every folder in the data folder that holds a
+Lua file of its own name is a script (`farm/farm.lua` is the script `farm`).
+Each runs in a Lua state of its own, so two scripts can use the same function and
+task names without meeting, and each has its own saved facts. (Images and
+actions are still one shared set of names.) Which scripts exist is answered by looking in the folder: there is no
+list to edit, and a folder added or removed while the engine runs is picked up.
+
+**The phone script.** The script called `phone` owns the phone's own screens.
+It defines two functions, and the engine calls them around every task:
+
+```lua
+-- phone/phone.lua
+function home()       -- from whatever is showing, get to the home screen
+    ...               -- true only when the home screen has been seen
+end
+
+function open(name)   -- on the home screen, open the app of the script `name`
+    ...               -- true only when its image was seen and tapped
+end
+```
+
+`home()`, then `open(<the task's script>)`, then the task, then `home()` again
+— however the task ended. So a task begins on its app's first screen and an
+app script holds nothing about the lock screen, the home screen or closing
+apps; the image that opens an app is recorded under the script's name. No task
+starts from a screen that has not been seen: if `home()` does not return true,
+nothing starts, and it counts as a failure of the phone script (3 in a row:
+nothing starts for 16 minutes). If `open` does not return true the task is not
+run, and that counts as a failure of the task's script. `pressHome()` exists
+only in the phone script.
 
 **Two rules the engine enforces** (each is an error, with the script line):
 
@@ -248,7 +287,7 @@ facts say right now.
 | `getOcrStr(key)` → string | The raw OCR text (for mixed text such as dates) |
 | `waitMs(ms)` | Block the bot thread (cancellable by `quit`/`bot stop`/`abort`) |
 | `queueWait(ms)` | Enqueue a pause in the action queue |
-| `pressHome()` | Android HOME key via the control socket |
+| `pressHome()` | Android HOME key via the control socket (in the phone script only) |
 | `log(msg)` | Print `[bot] msg` to the console and the detection log |
 | `stateSave(table)` | Persist a Lua table as JSON, atomically (temp file + rename) |
 | `stateLoad()` → table\|nil | Load the persisted state (see the float caveat below) |
@@ -268,8 +307,8 @@ primitives above. Action names are parameters, never assumptions:
 | `drainWhileVisible(roi, action, ms, tries)` → bool | Repeat an action while an ROI remains visible, up to `tries` times (default 20); false, with a log line, if it is still there |
 | `waitUntil(ms, fn)` | Poll `fn` until it returns non-nil, up to `ms` of real time; nil on timeout. `bot pause` never lands inside one |
 
-The script hot-reloads — edits are picked up live, between tasks, without
-restarting. Every load runs in a fresh Lua state, so nothing of the version
+Scripts hot-reload — a saved file is picked up live, between tasks, without
+restarting, and only that script is reloaded. Every load runs in a fresh Lua state, so nothing of the version
 before lingers (script-local variables and globals start over); a file that is
 refused or fails while loading changes nothing, and the version before keeps
 running. `roi_metadata.json` hot-reloads too, so thresholds, read-areas and
@@ -295,8 +334,8 @@ on purpose, or a circle that goes through a table of functions.
 
 ## State persistence
 
-`stateSave`/`stateLoad` give scripts crash-safe memory: a single JSON file
-(`state.json` in `GARDEN_STATE_DIR`, or next to the script), written atomically
+`stateSave`/`stateLoad` give each script crash-safe memory of its own: a single
+JSON file (`<script>/state.json` in `GARDEN_STATE_DIR`, or in the data folder), written atomically
 on every save so a kill mid-write can never corrupt it. Disk is always current,
 so a hot-reload or restart resumes from up-to-date state.
 

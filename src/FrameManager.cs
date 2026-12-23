@@ -67,6 +67,7 @@ namespace Garden
         public void ResumeBot()  { _bot.Resume(); }
         public void EvalLua(string code) => _bot.Eval(code);
         public void ShowTasks() => _bot.ShowTasks();
+        public void UseScript(string? name) => _bot.UseScript(name);
         public void AbortLua() => _bot.AbortEval();
         public void SetScanEnabled(bool on) => _roiDetector.SetScanEnabled(on);
         public bool ScanEnabled => _roiDetector.ScanEnabled;

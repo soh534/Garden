@@ -3,19 +3,22 @@ using System.Text.Json;
 
 namespace Garden.Bots
 {
-    // One piece of phone work a script has issued: the kind of work, when it
-    // should start (null: it has no time of its own and takes the phone when
-    // there is room), and what the engine calls to do it.
+    // One piece of phone work a script has issued: whose it is, the kind of
+    // work, when it should start (null: it has no time of its own and takes the
+    // phone when there is room), and what the engine calls to do it.
     public sealed class ScriptTask
     {
-        public ScriptTask(string name, double? at, object run)
+        public ScriptTask(string script, string name, double? at, object run)
         {
+            Script = script;
             Name = name;
             At = at;
             Run = run;
         }
 
+        public string Script { get; }
         public string Name { get; }
+        public string Label => $"{Script}: {Name}";
         public double? At { get; }
         public object Run { get; }
     }
@@ -24,14 +27,14 @@ namespace Garden.Bots
     // nothing about the task, so it is neither counted nor measured.
     public enum TaskOutcome { Ok, Failed, Error, Stopped }
 
-    // Decides which task gets the phone. It knows time and what has run; it
-    // knows nothing about screens or scripts. A task that has started always
-    // runs to its own end -- nothing here ends one. Times are seconds since the
-    // epoch, as a script's os.time() gives them.
+    // Decides which task gets the phone. It knows time, what has run and which
+    // script each task belongs to; it knows nothing about screens. A task that
+    // has started always runs to its own end -- nothing here ends one. Times are
+    // seconds since the epoch, as a script's os.time() gives them.
     public sealed class Scheduler
     {
-        public const int Attempts = 3;                // a failing task is started this many times in a row...
-        public const double RestSeconds = 16 * 60;    // ...then nothing starts for this long
+        public const int Attempts = 3;                // a script may fail this many times in a row...
+        public const double RestSeconds = 16 * 60;    // ...then nothing of it starts for this long
         public const int Remembered = 10;             // runs kept per task name; the longest is its expected length
 
         private sealed class Record
@@ -43,9 +46,9 @@ namespace Garden.Bots
 
         private readonly string _recordsPath;
         private readonly Action<string> _say;
-        private readonly Dictionary<string, Record> _records;
-        private int _failures;          // failed runs in a row
-        private double _restUntil;      // nothing starts before this
+        private readonly Dictionary<string, Dictionary<string, Record>> _records;   // script -> task name -> its runs
+        private readonly Dictionary<string, int> _failures = new();        // script -> failures in a row
+        private readonly Dictionary<string, double> _restUntil = new();    // script -> nothing of it starts before this
         private string? _lastPlan;      // the idle line last said, so it is said once
 
         public Scheduler(string recordsPath, Action<string> say)
@@ -55,19 +58,33 @@ namespace Garden.Bots
             _records = LoadRecords();
         }
 
+        // Is this script resting after its failures?
+        public bool Resting(string script, double now)
+        {
+            return now < RestUntil(script);
+        }
+
+        private double RestUntil(string script)
+        {
+            return _restUntil.TryGetValue(script, out double until) ? until : 0;
+        }
+
+        // When a timed task can start: its own time, or the end of its script's
+        // rest if that is later.
+        private double StartOf(ScriptTask task)
+        {
+            return Math.Max(task.At!.Value, RestUntil(task.Script));
+        }
+
         // The task to start now, or null when the phone should stay idle.
         //   - a task whose time has come goes first, the earliest time first;
         //   - else a task with no time of its own, if its expected length ends
         //     before the next timed start (one that has never run has no
         //     expected length yet: its first run is the measurement). Of several,
         //     the one that ran longest ago.
+        // Nothing of a resting script starts.
         public ScriptTask? Next(IReadOnlyList<ScriptTask> tasks, double now)
         {
-            if (now < _restUntil)
-            {
-                return null;    // said once, when the rest began
-            }
-
             ScriptTask? due = null;
             ScriptTask? upcoming = null;
             foreach (ScriptTask task in tasks)
@@ -76,49 +93,49 @@ namespace Garden.Bots
                 {
                     continue;
                 }
-                if (task.At <= now)
+                if (StartOf(task) <= now)
                 {
                     if (due == null || task.At < due.At)
                     {
                         due = task;
                     }
                 }
-                else if (upcoming == null || task.At < upcoming.At)
+                else if (upcoming == null || StartOf(task) < StartOf(upcoming))
                 {
                     upcoming = task;
                 }
             }
             if (due != null)
             {
-                return Start(due);
+                return due;
             }
 
-            double room = upcoming == null ? double.PositiveInfinity : upcoming.At!.Value - now;
+            double room = upcoming == null ? double.PositiveInfinity : StartOf(upcoming) - now;
             ScriptTask? spare = null;
             foreach (ScriptTask task in tasks)
             {
-                if (task.At != null)
+                if (task.At != null || Resting(task.Script, now))
                 {
                     continue;
                 }
-                double? expected = Expected(task.Name);
+                double? expected = Expected(task.Script, task.Name);
                 if (expected != null && expected > room)
                 {
                     continue;
                 }
-                if (spare == null || LastEnded(task.Name) < LastEnded(spare.Name))
+                if (spare == null || LastEnded(task.Script, task.Name) < LastEnded(spare.Script, spare.Name))
                 {
                     spare = task;
                 }
             }
             if (spare != null)
             {
-                return Start(spare);
+                return spare;
             }
 
             string plan = upcoming == null
-                ? "nothing to do: the script issued no tasks"
-                : $"idle until {Clock(upcoming.At!.Value)}: {upcoming.Name}";
+                ? "nothing to do: no script has a task that can start"
+                : $"idle until {Clock(StartOf(upcoming))}: {upcoming.Label}";
             if (plan != _lastPlan)
             {
                 _lastPlan = plan;
@@ -127,28 +144,58 @@ namespace Garden.Bots
             return null;
         }
 
-        private ScriptTask Start(ScriptTask task)
+        // The task Next gave has the phone from here on.
+        public void Started(ScriptTask task)
         {
             _lastPlan = null;
-            _say($"task started: {task.Name}");
-            return task;
+            _say($"task started: {task.Label}");
+        }
+
+        // The script did what was asked of it: its failures in a row end here.
+        public void Succeeded(string script)
+        {
+            _failures.Remove(script);
+        }
+
+        // One more failure in a row for this script; `what` is the line that says
+        // so. Returns true when it was the last one the engine accepts: nothing
+        // of that script starts for RestSeconds.
+        public bool Failed(string script, string what, double now, string? detail)
+        {
+            int count = (_failures.TryGetValue(script, out int before) ? before : 0) + 1;
+            _failures[script] = count;
+            _say($"{what} (failure {count} of {Attempts}){(detail == null ? "" : $": {detail}")}");
+            if (count < Attempts)
+            {
+                return false;
+            }
+            _failures.Remove(script);
+            _restUntil[script] = now + RestSeconds;
+            _lastPlan = null;
+            _say($"{Attempts} failures in a row: nothing of {script} starts until {Clock(now + RestSeconds)}");
+            return true;
         }
 
         // A started task has ended. Returns true when this was the last failure
-        // in a row the engine accepts: nothing starts for RestSeconds.
+        // in a row the engine accepts of its script.
         public bool Ended(ScriptTask task, double started, double ended, TaskOutcome outcome, string? error)
         {
             string length = Span(ended - started);
             if (outcome == TaskOutcome.Stopped)
             {
-                _say($"task ended: {task.Name} -- stopped, {length}");
+                _say($"task ended: {task.Label} -- stopped, {length}");
                 return false;
             }
 
-            if (!_records.TryGetValue(task.Name, out Record? record))
+            if (!_records.TryGetValue(task.Script, out Dictionary<string, Record>? ofScript))
+            {
+                ofScript = new Dictionary<string, Record>();
+                _records[task.Script] = ofScript;
+            }
+            if (!ofScript.TryGetValue(task.Name, out Record? record))
             {
                 record = new Record();
-                _records[task.Name] = record;
+                ofScript[task.Name] = record;
             }
             record.Lengths.Add(ended - started);
             if (record.Lengths.Count > Remembered)
@@ -160,56 +207,57 @@ namespace Garden.Bots
             if (outcome == TaskOutcome.Ok)
             {
                 record.LastDone = ended;
-                _failures = 0;
                 SaveRecords();
-                _say($"task ended: {task.Name} -- ok, {length}");
+                Succeeded(task.Script);
+                _say($"task ended: {task.Label} -- ok, {length}");
                 return false;
             }
 
             SaveRecords();
-            _failures++;
             string what = outcome == TaskOutcome.Error ? "error" : "failed";
-            string detail = error == null ? "" : $": {error}";
-            _say($"task ended: {task.Name} -- {what}, {length} (failure {_failures} of {Attempts}){detail}");
-            if (_failures < Attempts)
-            {
-                return false;
-            }
-            _failures = 0;
-            _restUntil = ended + RestSeconds;
-            _say($"{Attempts} failures in a row: nothing starts until {Clock(_restUntil)}");
-            return true;
+            return Failed(task.Script, $"task ended: {task.Label} -- {what}, {length}", ended, error);
         }
 
         // The expected length of a task: the longest of its remembered runs
         // (the cautious figure -- its use is to keep timed tasks from starting
         // late). Null if it has never run.
-        public double? Expected(string name)
+        public double? Expected(string script, string name)
         {
-            if (_records.TryGetValue(name, out Record? record) && record.Lengths.Count > 0)
+            Record? record = Find(script, name);
+            if (record != null && record.Lengths.Count > 0)
             {
                 return record.Lengths.Max();
             }
             return null;
         }
 
-        // When the task of this name last ended successfully; 0 if it never has.
-        public double LastDone(string name)
+        // When that script's task of this name last ended successfully; 0 if it never has.
+        public double LastDone(string script, string name)
         {
-            return _records.TryGetValue(name, out Record? record) ? record.LastDone : 0;
+            return Find(script, name)?.LastDone ?? 0;
         }
 
-        private double LastEnded(string name)
+        private double LastEnded(string script, string name)
         {
-            return _records.TryGetValue(name, out Record? record) ? record.LastEnded : 0;
+            return Find(script, name)?.LastEnded ?? 0;
+        }
+
+        private Record? Find(string script, string name)
+        {
+            if (_records.TryGetValue(script, out Dictionary<string, Record>? ofScript)
+                && ofScript.TryGetValue(name, out Record? record))
+            {
+                return record;
+            }
+            return null;
         }
 
         // A newly loaded script is new code: failures counted against the code
         // before it, and the rest they led to, do not carry over.
-        public void ScriptChanged()
+        public void ScriptChanged(string script)
         {
-            _failures = 0;
-            _restUntil = 0;
+            _failures.Remove(script);
+            _restUntil.Remove(script);
             _lastPlan = null;
         }
 
@@ -217,46 +265,49 @@ namespace Garden.Bots
         public List<string> Describe(IReadOnlyList<ScriptTask> tasks, double now)
         {
             var lines = new List<string> { $"now {Clock(now)}" };
-            if (now < _restUntil)
+            foreach (KeyValuePair<string, double> rest in _restUntil.OrderBy(r => r.Key, StringComparer.Ordinal))
             {
-                lines.Add($"resting until {Clock(_restUntil)} ({Attempts} failures in a row)");
+                if (now < rest.Value)
+                {
+                    lines.Add($"{rest.Key}: resting until {Clock(rest.Value)} ({Attempts} failures in a row)");
+                }
             }
-            else if (_failures > 0)
+            foreach (KeyValuePair<string, int> failed in _failures.OrderBy(f => f.Key, StringComparer.Ordinal))
             {
-                lines.Add($"{_failures} of {Attempts} failures in a row so far");
+                lines.Add($"{failed.Key}: {failed.Value} of {Attempts} failures in a row so far");
             }
             if (tasks.Count == 0)
             {
-                lines.Add("the script issued no tasks");
+                lines.Add("no script has issued a task");
             }
             foreach (ScriptTask task in tasks)
             {
                 string when = task.At == null ? "when there is room" : $"at {Clock(task.At.Value)}";
-                double? expected = Expected(task.Name);
+                double? expected = Expected(task.Script, task.Name);
                 string length = expected == null
                     ? "not measured yet"
-                    : $"expected {Span(expected.Value)} (longest of its last {_records[task.Name].Lengths.Count} runs)";
-                lines.Add($"{task.Name}: {when}, {length}");
+                    : $"expected {Span(expected.Value)} (longest of its last {Find(task.Script, task.Name)!.Lengths.Count} runs)";
+                lines.Add($"{task.Label}: {when}, {length}");
             }
             return lines;
         }
 
-        private Dictionary<string, Record> LoadRecords()
+        private Dictionary<string, Dictionary<string, Record>> LoadRecords()
         {
             if (!File.Exists(_recordsPath))
             {
-                return new Dictionary<string, Record>();
+                return new Dictionary<string, Dictionary<string, Record>>();
             }
             try
             {
-                return JsonSerializer.Deserialize<Dictionary<string, Record>>(File.ReadAllText(_recordsPath))
-                    ?? new Dictionary<string, Record>();
+                return JsonSerializer.Deserialize<Dictionary<string, Dictionary<string, Record>>>(File.ReadAllText(_recordsPath))
+                    ?? new Dictionary<string, Dictionary<string, Record>>();
             }
             catch (Exception ex) when (ex is JsonException || ex is IOException)
             {
                 // run lengths are measurements: an unreadable file is measured again
                 _say($"task records not readable ({ex.Message}) -- starting them again");
-                return new Dictionary<string, Record>();
+                return new Dictionary<string, Dictionary<string, Record>>();
             }
         }
 

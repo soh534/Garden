@@ -173,6 +173,12 @@ namespace Garden
                     _frameManager.ShowTasks();
                     return true;
 
+                case "script":
+                    if (parts.Length == 1) { _frameManager.UseScript(null); }
+                    else if (verb == "use" && parts.Length == 3) { _frameManager.UseScript(parts[2]); }
+                    else { Console.WriteLine("Usage: script | script use <name>"); }
+                    return true;
+
                 case "lua":
                     int sp = command.IndexOf(' ');
                     if (sp >= 0 && sp + 1 < command.Length) { _frameManager.EvalLua(command.Substring(sp + 1)); }
@@ -209,7 +215,9 @@ namespace Garden
             Console.WriteLine("  action remove <name>        - Remove an action");
             Console.WriteLine("  roi record <name>           - Record an ROI and save it as <name>");
             Console.WriteLine("  roi record fixed <name>     - Record a fixed-location ROI (checked in place, no search)");
-            Console.WriteLine("  lua <code>                  - Run Lua against the live bot state (debug)");
+            Console.WriteLine("  script                      - List the scripts; * marks the working one");
+            Console.WriteLine("  script use <name>           - Choose the working script (the one `lua` runs in)");
+            Console.WriteLine("  lua <code>                  - Run Lua in the working script's live state (debug)");
             Console.WriteLine("  abort                       - Stop a running 'lua' eval");
             Console.WriteLine("  scan on | scan off          - Toggle the background detection scan / overlay");
             Console.WriteLine("  roi stop                    - Cancel ROI recording");
@@ -227,7 +235,7 @@ namespace Garden
             Console.WriteLine("  bot start                   - Start the bot automation");
             Console.WriteLine("  bot stop                    - Stop the bot automation");
             Console.WriteLine("  bot pause | bot resume      - Hold at the next wait, mid-script / continue from that exact point");
-            Console.WriteLine("  tasks                       - Show the tasks the script has issued, and when each is due");
+            Console.WriteLine("  tasks                       - Show the tasks the scripts have issued, and when each is due");
             Console.WriteLine("  help                        - Show this help message");
             Console.WriteLine("  quit                        - Exit application");
             Console.WriteLine();

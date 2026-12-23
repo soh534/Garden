@@ -1,7 +1,7 @@
 # Tasks: one phone, many scripts
 
-Design draft. Step 1 of "Steps" is built: tasks and the scheduler, with one
-script and the files where they were. "Built so far" at the end says exactly
+Design draft. Steps 1 and 2 of "Steps" are built: tasks and the scheduler, and
+the phone script around every task. "Built so far" at the end says exactly
 what exists. Everything else in this document is not built yet.
 
 ## The idea
@@ -206,8 +206,10 @@ end
 ```
 
 The engine calls `home()` before every task and after every task, however the
-task ended. If it returns false, the scheduler stops and says so. No task is
-ever started from a screen that has not been seen.
+task ended. If it does not return true, nothing starts: that is a failure of
+the phone script, counted like any script's (two more tries, then a 16-minute
+rest with the video kept), and `home()` is tried again before anything else.
+No task is ever started from a screen that has not been seen.
 
 Everything a person sets up on their own phone belongs to the phone script:
 the wallpaper, the lock screen, and where each app's icon sits. That includes
@@ -403,17 +405,32 @@ run lengths measured and kept in `tasks.json`; three failures in a row, then a
 16-minute rest with the video kept; every load of a script file in a fresh Lua
 state; the `tasks` console command.
 
+Step 2. A script is a folder holding a Lua file of its own name, found by
+looking (added and removed folders are picked up while running); each script
+has a Lua state, saved facts (`<script>/state.json`), run records and a
+failure count of its own, and a save reloads that script only. The script
+called `phone` defines `home()` and `open(name)`; the engine calls `home()`,
+`open(<the task's script>)`, the task, `home()`; it also calls `home()` first
+of all after starting, and again before anything else whenever the last
+`home()` did not return true. `pressHome()` exists in the phone script only.
+`script` and `script use <name>` choose the script `lua` runs in.
+
 Not built, though described above:
 
-- `home()` and `open(name)` around every task. A task still opens and closes
-  its own app.
-- More than one script, the folder per script, the working script in the
-  console, and one log per script.
+- Images and actions per script: `rois/` and `actions/` are still one shared
+  set of names, so the image that opens an app is simply the image named after
+  its script.
+- One log per script, and recording commands that follow the working script.
+- `home()` does not check that no app is left running behind the home screen.
+  It closes the app that is in front.
 - Logging two timed tasks that ask for overlapping times ahead of time.
 - The first figure for a spare-time task that has never run. Its first run is
   the measurement.
 
 Choices made while building that are still the owner's to change:
+
+- A `home()` that fails is retried under the same rule as a failing task,
+  rather than stopping the scheduler until a person looks.
 
 - Of several spare-time tasks that fit, the one that ran longest ago goes
   first.

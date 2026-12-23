@@ -8,19 +8,32 @@ namespace Garden.Bots
     {
         private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
 
-        private Lua _lua;       // the state of the script that last loaded (before any has: the engine's words alone)
+        // One script: a folder in the data folder holding a Lua file of its own
+        // name. Each has a Lua state of its own, so two scripts can use the same
+        // names without meeting.
+        private sealed class Script
+        {
+            public Lua? Lua;             // the state its file last loaded into; null until one has
+            public string? Text;         // the file content that is loaded
+            public string? FailedText;   // the content that last failed to load: judged once, not again
+            public string? IoProblem;    // said once while the file cannot be read
+        }
+
+        private readonly string _dataRoot;
+        private readonly SortedDictionary<string, Script> _scripts = new(StringComparer.Ordinal);
+        private string? _working;        // the script `lua` runs in
         private readonly RoiDetector _roiDetector;
         private readonly ActionPlayer _actionPlayer;
         private readonly TaskLoop _taskLoop;
         private readonly string? _stdlib;   // the text of stdlib.lua, as it was when the engine started
 
-        public LuaBot(string scriptPath, RoiDetector roiDetector, ActionPlayer actionPlayer)
+        public LuaBot(string dataRoot, RoiDetector roiDetector, ActionPlayer actionPlayer)
         {
-            _scriptPath = scriptPath;
+            _dataRoot = dataRoot;
             _roiDetector = roiDetector;
             _actionPlayer = actionPlayer;
             _taskLoop = new TaskLoop(
-                new Scheduler(Path.Combine(Path.GetDirectoryName(StatePath)!, "tasks.json"), Say),
+                new Scheduler(Path.Combine(StateDir, "tasks.json"), Say),
                 () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0,
                 Say);
 
@@ -36,26 +49,25 @@ namespace Garden.Bots
                 Logger.Warn($"stdlib.lua not found at {stdlibPath}; stdlib combinators unavailable");
             }
 
-            _lua = NewState();
-
-            // a script that is refused or does not compile leaves the engine up with
-            // no bot; the next save of the file is tried (see LoadScript)
-            _reloadPending = !LoadScript();
-
-            _watcher = new FileSystemWatcher(Path.GetDirectoryName(scriptPath)!, Path.GetFileName(scriptPath))
+            // a new or removed folder changes which scripts there are
+            _rootWatcher = new FileSystemWatcher(dataRoot)
             {
-                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName,
+                NotifyFilter = NotifyFilters.DirectoryName,
                 EnableRaisingEvents = true
             };
-            _watcher.Changed += OnScriptFileChanged;
-            _watcher.Created += OnScriptFileChanged;
-            _watcher.Renamed += (_, _) => OnScriptFileChanged(null, null!);
+            _rootWatcher.Created += OnDataChanged;
+            _rootWatcher.Deleted += OnDataChanged;
+            _rootWatcher.Renamed += OnDataChanged;
+
+            // a script that is refused or does not compile is simply not loaded;
+            // the next save of its file is tried (see LoadScript)
+            Rescan();
         }
 
         // A Lua state holding the engine's words and the stdlib, and no script.
-        // Every load of the script file gets a new one, so nothing of a script
+        // Every load of a script file gets a new one, so nothing of a script
         // that was loaded before can linger in the one that runs.
-        private Lua NewState()
+        private Lua NewState(string script)
         {
             var lua = new Lua();
             lua.State.Encoding = System.Text.Encoding.UTF8;
@@ -75,15 +87,19 @@ namespace Garden.Bots
             lua["roiFindAll"]    = PhoneRead<string, LuaTable>("roiFindAll", name => RoiFindAll(lua, name));
             lua["queueActionAtPoint"] = Phone<string, int, int>("queueActionAtPoint", (actionName, x, y) => QueueActionAtPoint(actionName, x, y));
             lua["saveVideoEvidence"] = PhoneRead<string, string>("saveVideoEvidence", tag => PreserveVideo?.Invoke(tag) ?? "");
-            lua["pressHome"]     = Phone("pressHome", InputManager.Home);
-            lua["stateSave"]     = Phone<LuaTable>("stateSave", t => StateSave(t));
-            lua["stateLoad"]     = (Func<object?>)(() => StateLoad(lua));
+            if (script == TaskLoop.PhoneScript)
+            {
+                // the home screen is the phone script's: no other script can go there
+                lua["pressHome"] = Phone("pressHome", InputManager.Home);
+            }
+            lua["stateSave"]     = Phone<LuaTable>("stateSave", t => StateSave(script, t));
+            lua["stateLoad"]     = (Func<object?>)(() => StateLoad(script, lua));
             lua["log"]           = (Action<string>)(msg =>
             {
                 Console.WriteLine($"{DateTime.Now:MM-dd HH:mm:ss}  [bot] {msg}");
                 _roiDetector.LogEvent(msg);
             });
-            _taskLoop.Bind(lua);    // task, lastDone
+            _taskLoop.Bind(lua, script);    // task, lastDone
 
             if (_stdlib != null)
             {
@@ -93,7 +109,7 @@ namespace Garden.Bots
         }
 
         // Every word that looks at, touches or waits for the phone, or saves, is
-        // bound through one of these: inside the script's tasks() it is an error.
+        // bound through one of these: inside a script's tasks() it is an error.
         // The list of tasks depends on the clock and saved facts alone.
         private void NotInTasks(string word)
         {
@@ -116,20 +132,18 @@ namespace Garden.Bots
             _roiDetector.LogEvent($"(engine) {msg}");
         }
 
-        private readonly string _scriptPath;
-        private string? _failedText;      // the file content that last failed to load: judged once, not again
-        private string? _lastIoProblem;   // said once while the file cannot be read
         private volatile bool _enabled = false;
-        private volatile bool _reloadPending = false;
+        private long _rescanAt;           // when the data folder is looked at again (UTC ticks); 0 = nothing changed
         private volatile string? _pendingEval = null;
+        private volatile string? _pendingUse = null;      // `script` / `script use <name>` asked for ("" = just list)
         private volatile bool _showTasks = false;
         private volatile bool _evaluating = false;
         private volatile bool _abortEval = false;
         private volatile bool _pauseRequested = false;
         private volatile bool _held = false;
         private int _pollDepth;       // bot thread only; > 0 = inside a timed poll
-        private readonly FileSystemWatcher _watcher;
-        private DateTime _lastWatcherEvent = DateTime.MinValue;
+        private readonly FileSystemWatcher _rootWatcher;
+        private readonly Dictionary<string, FileSystemWatcher> _folderWatchers = new(StringComparer.OrdinalIgnoreCase);
         private CancellationToken _token;
 
         // wired by FrameManager once the VideoRing exists
@@ -207,34 +221,78 @@ namespace Garden.Bots
         public void Eval(string code) => _pendingEval = code;
         public void ShowTasks() => _showTasks = true;
         public void AbortEval() => _abortEval = true;
+        public void UseScript(string? name) => _pendingUse = name ?? "";
 
         public void Dispose()
         {
-            _watcher.Dispose();
-            _lua.Dispose();
+            _rootWatcher.Dispose();
+            foreach (FileSystemWatcher watcher in _folderWatchers.Values) { watcher.Dispose(); }
+            foreach (Script script in _scripts.Values) { script.Lua?.Dispose(); }
         }
 
-        private void OnScriptFileChanged(object? sender, FileSystemEventArgs e)
+        // Something in the data folder changed. The folder is looked at again a
+        // moment after the last change, so a save made in several steps (write a
+        // temporary file, then rename it) is seen whole.
+        private void OnDataChanged(object? sender, FileSystemEventArgs e)
         {
-            if ((DateTime.UtcNow - _lastWatcherEvent).TotalMilliseconds < 500) { return; }
-            _lastWatcherEvent = DateTime.UtcNow;
-            _reloadPending = true;
+            Interlocked.Exchange(ref _rescanAt, DateTime.UtcNow.AddMilliseconds(300).Ticks);
+        }
+
+        // The script `lua` runs in: the one chosen with `script use`, or while
+        // none is chosen (or it is gone) the first by name.
+        private string? Working()
+        {
+            if (_working != null && _scripts.TryGetValue(_working, out Script? chosen) && chosen.Lua != null)
+            {
+                return _working;
+            }
+            foreach (KeyValuePair<string, Script> script in _scripts)
+            {
+                if (script.Value.Lua != null) { return script.Key; }
+            }
+            return null;
+        }
+
+        // `script` lists the scripts; `script use <name>` chooses the working one
+        private void ShowScripts(string use)
+        {
+            if (use != "")
+            {
+                if (_scripts.TryGetValue(use, out Script? script) && script.Lua != null) { _working = use; }
+                else { Console.WriteLine($"[script] no loaded script is called '{use}'"); }
+            }
+            string? working = Working();
+            foreach (KeyValuePair<string, Script> script in _scripts)
+            {
+                string state = script.Value.Lua == null ? "not loaded (see the log for why)" : "loaded";
+                Console.WriteLine($"[script] {(script.Key == working ? "*" : " ")} {script.Key}: {state}");
+            }
+            if (_scripts.Count == 0)
+            {
+                Console.WriteLine($"[script] none: a script is a folder in {_dataRoot} holding a Lua file of its own name");
+            }
         }
 
         private void RunEval(string code)
         {
+            string? working = Working();
+            if (working == null)
+            {
+                Console.WriteLine("[lua] no script is loaded");
+                return;
+            }
             _evaluating = true;
             _abortEval = false;
             try
             {
-                var results = _lua.DoString(code);
+                var results = _scripts[working].Lua!.DoString(code);
                 if (results != null && results.Length > 0)
                 {
-                    foreach (var r in results) { Console.WriteLine($"[lua] => {r ?? "nil"}"); }
+                    foreach (var r in results) { Console.WriteLine($"[lua {working}] => {r ?? "nil"}"); }
                 }
                 else
                 {
-                    Console.WriteLine("[lua] ok");
+                    Console.WriteLine($"[lua {working}] ok");
                 }
             }
             catch (Exception ex)
@@ -245,40 +303,51 @@ namespace Garden.Bots
             finally { _evaluating = false; _abortEval = false; }
         }
 
-        // State lives next to the script unless GARDEN_STATE_DIR points elsewhere
-        // (e.g. a synced folder shared between machines). Data (scripts, ROIs,
-        // actions) is durable and versioned; state is mutable runtime memory.
-        private string StatePath
+        // Where what the engine remembers is kept: GARDEN_STATE_DIR (for example
+        // a synced folder, readable from another device), or the data folder
+        // itself. Data (scripts, ROIs, actions) is durable and versioned; state is
+        // mutable runtime memory.
+        private string StateDir
         {
             get
             {
                 string? dir = Environment.GetEnvironmentVariable("GARDEN_STATE_DIR");
-                if (string.IsNullOrEmpty(dir)) { return Path.Combine(Path.GetDirectoryName(_scriptPath)!, "state.json"); }
+                if (string.IsNullOrEmpty(dir)) { return _dataRoot; }
                 Directory.CreateDirectory(dir);
-                return Path.Combine(dir, "state.json");
+                return dir;
             }
+        }
+
+        // A script's saved facts are its own: <state folder>/<script>/state.json
+        private string StatePath(string script)
+        {
+            string dir = Path.Combine(StateDir, script);
+            Directory.CreateDirectory(dir);
+            return Path.Combine(dir, "state.json");
         }
 
         // Persist a Lua table as JSON, atomically (temp file + rename) so a kill
         // mid-write can never leave a corrupt state file.
-        private void StateSave(LuaTable table)
+        private void StateSave(string script, LuaTable table)
         {
             try
             {
+                string path = StatePath(script);
                 string json = JsonSerializer.Serialize(LuaToObject(table), new JsonSerializerOptions { WriteIndented = true });
-                string tmp = StatePath + ".tmp";
+                string tmp = path + ".tmp";
                 File.WriteAllText(tmp, json);
-                File.Move(tmp, StatePath, true);
+                File.Move(tmp, path, true);
             }
             catch (Exception ex) { Logger.Error($"stateSave failed: {ex.Message}"); }
         }
 
-        private object? StateLoad(Lua lua)
+        private object? StateLoad(string script, Lua lua)
         {
             try
             {
-                if (!File.Exists(StatePath)) { return null; }
-                using var doc = JsonDocument.Parse(File.ReadAllText(StatePath));
+                string path = StatePath(script);
+                if (!File.Exists(path)) { return null; }
+                using var doc = JsonDocument.Parse(File.ReadAllText(path));
                 return JsonToLua(lua, doc.RootElement);
             }
             catch (Exception ex)
@@ -339,78 +408,128 @@ namespace Garden.Bots
         // a table belongs to the state it was made in, so the state is always named
         private static LuaTable NewTable(Lua lua) => (LuaTable)lua.DoString("return {}")[0];
 
-        // The one place the script file becomes running code: at start and on every
+        // Which scripts there are is answered by looking: every folder in the data
+        // folder that holds a Lua file of its own name is one. Called at start and
+        // after anything in the data folder changed.
+        private void Rescan()
+        {
+            var folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var found = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (string dir in Directory.GetDirectories(_dataRoot))
+            {
+                folders.Add(dir);
+                string name = Path.GetFileName(dir);
+                if (File.Exists(Path.Combine(dir, name + ".lua")))
+                {
+                    found.Add(name);
+                }
+            }
+
+            // a Lua file saved into any folder is a change: watch them all
+            foreach (string dir in folders)
+            {
+                if (!_folderWatchers.ContainsKey(dir))
+                {
+                    var watcher = new FileSystemWatcher(dir, "*.lua")
+                    {
+                        NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName,
+                        EnableRaisingEvents = true
+                    };
+                    watcher.Changed += OnDataChanged;
+                    watcher.Created += OnDataChanged;
+                    watcher.Deleted += OnDataChanged;
+                    watcher.Renamed += OnDataChanged;
+                    _folderWatchers[dir] = watcher;
+                }
+            }
+            foreach (string dir in _folderWatchers.Keys.Where(d => !folders.Contains(d)).ToList())
+            {
+                _folderWatchers[dir].Dispose();
+                _folderWatchers.Remove(dir);
+            }
+
+            foreach (string name in found)
+            {
+                LoadScript(name);
+            }
+            foreach (string name in _scripts.Keys.Where(n => !found.Contains(n)).ToList())
+            {
+                if (_scripts[name].Lua != null)
+                {
+                    _taskLoop.Drop(name);
+                    _scripts[name].Lua!.Dispose();
+                    Say($"{name}: its file is gone -- the script is removed");
+                }
+                _scripts.Remove(name);
+            }
+        }
+
+        // The one place a script file becomes running code: at start and on every
         // save. The text that is checked is the text that is run, and it runs in a
         // state of its own. A file that is refused (ScriptCheck), does not compile
         // or fails while loading changes nothing -- whatever was loaded before
         // keeps running, untouched -- and that same content is not judged again.
-        private bool LoadScript()
+        private void LoadScript(string name)
         {
+            if (!_scripts.TryGetValue(name, out Script? script))
+            {
+                script = new Script();
+                _scripts[name] = script;
+            }
+            string path = Path.Combine(_dataRoot, name, name + ".lua");
             string text;
             try
             {
-                text = File.ReadAllText(_scriptPath);
-                _lastIoProblem = null;
+                text = File.ReadAllText(path);
+                script.IoProblem = null;
             }
             catch (IOException ex)
             {
-                // mid-save, or gone: tried again on the next pass, said once
-                if (ex.Message != _lastIoProblem)
+                // mid-save: looked at again shortly, said once
+                if (ex.Message != script.IoProblem)
                 {
-                    _lastIoProblem = ex.Message;
+                    script.IoProblem = ex.Message;
                     Logger.Error($"Script not readable: {ex.Message}");
-                    _roiDetector.LogEvent($"(engine) SCRIPT NOT READABLE: {ex.Message}");
+                    Say($"{name}: SCRIPT NOT READABLE: {ex.Message}");
                 }
-                return false;
+                Interlocked.Exchange(ref _rescanAt, DateTime.UtcNow.AddMilliseconds(500).Ticks);
+                return;
             }
-            if (text == _failedText) { return false; }
+            if (text == script.Text || text == script.FailedText) { return; }
 
             List<string> problems = ScriptCheck.Problems(text);
             if (problems.Count > 0)
             {
-                _failedText = text;
+                script.FailedText = text;
                 foreach (string problem in problems)
                 {
-                    Console.WriteLine($"[LuaBot] script refused -- {problem}");
-                    _roiDetector.LogEvent($"(engine) SCRIPT REFUSED: {problem}");
+                    Say($"{name}: SCRIPT REFUSED: {problem}");
                 }
-                return false;
+                return;
             }
 
-            Lua fresh = NewState();
+            Lua fresh = NewState(name);
             try
             {
-                fresh.DoString(text, "@" + _scriptPath);   // "@": errors name the file and line, as DoFile's do
+                fresh.DoString(text, "@" + path);   // "@": errors name the file and line, as DoFile's do
             }
             catch (Exception ex)
             {
                 fresh.Dispose();
-                _failedText = text;
+                script.FailedText = text;
                 string reason = TaskLoop.Reason(ex);
                 Logger.Error($"Script load failed: {reason}");
-                _roiDetector.LogEvent($"(engine) RELOAD FAILED: {reason}");
-                return false;
+                Say($"{name}: RELOAD FAILED: {reason}");
+                return;
             }
 
-            _failedText = null;
-            Lua before = _lua;
-            _lua = fresh;
-            _taskLoop.Use(fresh);
-            before.Dispose();
-            if (!_taskLoop.HasTasks)
-            {
-                Logger.Error("gardenbot.lua does not define a tasks() function");
-                _roiDetector.LogEvent("(engine) script has no tasks() -- nothing to run");
-            }
-            return true;
-        }
-
-        private void ReloadScript()
-        {
-            if (!LoadScript()) { return; }   // stays pending: the file's next content is tried
-            _reloadPending = false;
-            Console.WriteLine("[LuaBot] gardenbot.lua reloaded.");
-            _roiDetector.LogEvent("(engine) gardenbot.lua reloaded");
+            Lua? before = script.Lua;
+            script.Lua = fresh;
+            script.Text = text;
+            script.FailedText = null;
+            _taskLoop.Use(name, fresh);
+            before?.Dispose();
+            Say(before == null ? $"{name}: script loaded" : $"{name}: script reloaded");
         }
 
         // { {x=, y=, score=, clickX=, clickY=, read={area=text}}, ... } top to bottom
@@ -525,7 +644,14 @@ namespace Garden.Bots
             _token = token;
             while (!token.IsCancellationRequested)
             {
-                if (_reloadPending) { ReloadScript(); }
+                long rescanAt = Interlocked.Read(ref _rescanAt);
+                if (rescanAt != 0 && DateTime.UtcNow.Ticks >= rescanAt)
+                {
+                    Interlocked.CompareExchange(ref _rescanAt, 0, rescanAt);   // a change since then keeps its own time
+                    Rescan();
+                }
+                var use = Interlocked.Exchange(ref _pendingUse, null);
+                if (use != null) { ShowScripts(use); }
                 var evalCode = Interlocked.Exchange(ref _pendingEval, null);
                 if (evalCode != null) { RunEval(evalCode); }
                 if (_showTasks)
@@ -561,7 +687,7 @@ namespace Garden.Bots
             }
         }
 
-        // what an exception out of a task's run means
+        // what an exception out of a script means
         private TaskOutcome? Judge(Exception ex)
         {
             if (HasInChain<OperationCanceledException>(ex)) { return null; }             // the engine is stopping
