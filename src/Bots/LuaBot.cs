@@ -8,52 +8,35 @@ namespace Garden.Bots
     {
         private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
 
-        private readonly Lua _lua;
+        private Lua _lua;       // the state of the script that last loaded (before any has: the engine's words alone)
         private readonly RoiDetector _roiDetector;
         private readonly ActionPlayer _actionPlayer;
+        private readonly TaskLoop _taskLoop;
+        private readonly string? _stdlib;   // the text of stdlib.lua, as it was when the engine started
 
         public LuaBot(string scriptPath, RoiDetector roiDetector, ActionPlayer actionPlayer)
         {
             _scriptPath = scriptPath;
             _roiDetector = roiDetector;
             _actionPlayer = actionPlayer;
+            _taskLoop = new TaskLoop(
+                new Scheduler(Path.Combine(Path.GetDirectoryName(StatePath)!, "tasks.json"), Say),
+                () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0,
+                Say);
 
-            _lua = new Lua();
-            _lua.State.Encoding = System.Text.Encoding.UTF8;
-
-            _lua["queueWait"]     = (Action<int>)(ms => _actionPlayer.QueueWait(ms));
-            _lua["waitMs"]        = (Action<int>)(ms => WaitMs(ms));
-            // internal, for stdlib's waitUntil only: a timed poll is tied to the real
-            // game, so `bot pause` must not land inside one -- it waits for the poll to end
-            _lua["_pollEnter"]    = (Action)(() => _pollDepth++);
-            _lua["_pollExit"]     = (Action)(() => { if (_pollDepth > 0) { _pollDepth--; } });
-            _lua["getOcrInt"]     = (Func<string, int>)(key => GetOcrInt(key));
-            _lua["getOcrStr"]     = (Func<string, string>)(key => GetOcrStr(key));
-            _lua["queueAction"]   = (Action<string>)(actionName => QueueAction(actionName, null));
-            _lua["queueActionAt"] = (Action<string, string>)((actionName, roiName) => QueueAction(actionName, roiName));
-            _lua["getRoiScore"]   = (Func<string, double>)(roiName => GetRoiScore(roiName));
-            _lua["roiVisible"]    = (Func<string, bool>)(name => RoiVisible(name));
-            _lua["roiFindAll"]    = (Func<string, LuaTable>)(name => RoiFindAll(name));
-            _lua["queueActionAtPoint"] = (Action<string, int, int>)((actionName, x, y) => QueueActionAtPoint(actionName, x, y));
-            _lua["saveVideoEvidence"] = (Func<string, string>)(tag => PreserveVideo?.Invoke(tag) ?? "");
-            _lua["pressHome"]     = (Action)(InputManager.Home);
-            _lua["log"]           = (Action<string>)(msg =>
-            {
-                Console.WriteLine($"{DateTime.Now:MM-dd HH:mm:ss}  [bot] {msg}");
-                _roiDetector.LogEvent(msg);
-            });
-            _lua["stateSave"]     = (Action<LuaTable>)(t => StateSave(t));
-            _lua["stateLoad"]     = (Func<object?>)(StateLoad);
-
+            // read once: every state this engine makes gets the stdlib it was built
+            // with, whatever happens to the file afterwards
             string stdlibPath = Path.Combine(AppContext.BaseDirectory, "stdlib.lua");
             if (File.Exists(stdlibPath))
             {
-                _lua.DoFile(stdlibPath);
+                _stdlib = File.ReadAllText(stdlibPath);
             }
             else
             {
                 Logger.Warn($"stdlib.lua not found at {stdlibPath}; stdlib combinators unavailable");
             }
+
+            _lua = NewState();
 
             // a script that is refused or does not compile leaves the engine up with
             // no bot; the next save of the file is tried (see LoadScript)
@@ -69,13 +52,77 @@ namespace Garden.Bots
             _watcher.Renamed += (_, _) => OnScriptFileChanged(null, null!);
         }
 
+        // A Lua state holding the engine's words and the stdlib, and no script.
+        // Every load of the script file gets a new one, so nothing of a script
+        // that was loaded before can linger in the one that runs.
+        private Lua NewState()
+        {
+            var lua = new Lua();
+            lua.State.Encoding = System.Text.Encoding.UTF8;
+
+            lua["queueWait"]     = Phone<int>("queueWait", ms => _actionPlayer.QueueWait(ms));
+            lua["waitMs"]        = Phone<int>("waitMs", ms => WaitMs(ms));
+            // internal, for stdlib's waitUntil only: a timed poll is tied to the real
+            // game, so `bot pause` must not land inside one -- it waits for the poll to end
+            lua["_pollEnter"]    = Phone("waitUntil", () => _pollDepth++);
+            lua["_pollExit"]     = (Action)(() => { if (_pollDepth > 0) { _pollDepth--; } });
+            lua["getOcrInt"]     = PhoneRead<string, int>("getOcrInt", key => GetOcrInt(key));
+            lua["getOcrStr"]     = PhoneRead<string, string>("getOcrStr", key => GetOcrStr(key));
+            lua["queueAction"]   = Phone<string>("queueAction", actionName => QueueAction(actionName, null));
+            lua["queueActionAt"] = Phone<string, string>("queueActionAt", (actionName, roiName) => QueueAction(actionName, roiName));
+            lua["getRoiScore"]   = PhoneRead<string, double>("getRoiScore", roiName => GetRoiScore(roiName));
+            lua["roiVisible"]    = PhoneRead<string, bool>("roiVisible", name => RoiVisible(name));
+            lua["roiFindAll"]    = PhoneRead<string, LuaTable>("roiFindAll", name => RoiFindAll(lua, name));
+            lua["queueActionAtPoint"] = Phone<string, int, int>("queueActionAtPoint", (actionName, x, y) => QueueActionAtPoint(actionName, x, y));
+            lua["saveVideoEvidence"] = PhoneRead<string, string>("saveVideoEvidence", tag => PreserveVideo?.Invoke(tag) ?? "");
+            lua["pressHome"]     = Phone("pressHome", InputManager.Home);
+            lua["stateSave"]     = Phone<LuaTable>("stateSave", t => StateSave(t));
+            lua["stateLoad"]     = (Func<object?>)(() => StateLoad(lua));
+            lua["log"]           = (Action<string>)(msg =>
+            {
+                Console.WriteLine($"{DateTime.Now:MM-dd HH:mm:ss}  [bot] {msg}");
+                _roiDetector.LogEvent(msg);
+            });
+            _taskLoop.Bind(lua);    // task, lastDone
+
+            if (_stdlib != null)
+            {
+                lua.DoString(_stdlib, "@stdlib.lua");
+            }
+            return lua;
+        }
+
+        // Every word that looks at, touches or waits for the phone, or saves, is
+        // bound through one of these: inside the script's tasks() it is an error.
+        // The list of tasks depends on the clock and saved facts alone.
+        private void NotInTasks(string word)
+        {
+            if (_taskLoop.Collecting)
+            {
+                throw new InvalidOperationException(
+                    $"{word}: not inside tasks() -- the list of tasks may depend only on the clock and saved facts");
+            }
+        }
+        private Action Phone(string word, Action f) => () => { NotInTasks(word); f(); };
+        private Action<A> Phone<A>(string word, Action<A> f) => a => { NotInTasks(word); f(a); };
+        private Action<A, B> Phone<A, B>(string word, Action<A, B> f) => (a, b) => { NotInTasks(word); f(a, b); };
+        private Action<A, B, C> Phone<A, B, C>(string word, Action<A, B, C> f) => (a, b, c) => { NotInTasks(word); f(a, b, c); };
+        private Func<A, R> PhoneRead<A, R>(string word, Func<A, R> f) => a => { NotInTasks(word); return f(a); };
+
+        // an engine line: on the console and in the flight recorder, like a script's log()
+        private void Say(string msg)
+        {
+            Console.WriteLine($"{DateTime.Now:MM-dd HH:mm:ss}  [bot] (engine) {msg}");
+            _roiDetector.LogEvent($"(engine) {msg}");
+        }
+
         private readonly string _scriptPath;
-        private LuaFunction? _main;       // the loaded script's main(); null until a script has loaded
         private string? _failedText;      // the file content that last failed to load: judged once, not again
         private string? _lastIoProblem;   // said once while the file cannot be read
         private volatile bool _enabled = false;
         private volatile bool _reloadPending = false;
         private volatile string? _pendingEval = null;
+        private volatile bool _showTasks = false;
         private volatile bool _evaluating = false;
         private volatile bool _abortEval = false;
         private volatile bool _pauseRequested = false;
@@ -125,7 +172,7 @@ namespace Garden.Bots
             CheckAbort();
         }
 
-        // `bot pause` takes effect HERE and only here (plus between passes, in Run):
+        // `bot pause` takes effect HERE and only here (plus between tasks, in Run):
         // inside a relative wait, where nothing but settle-time is passing. The
         // wait's own counter doesn't advance while held, so it keeps its remaining
         // time. Never inside a timed poll (waitUntil): those track the real game,
@@ -158,6 +205,7 @@ namespace Garden.Bots
         public bool PauseRequested => _pauseRequested;
         public bool IsHeld         => _held;
         public void Eval(string code) => _pendingEval = code;
+        public void ShowTasks() => _showTasks = true;
         public void AbortEval() => _abortEval = true;
 
         public void Dispose()
@@ -225,13 +273,13 @@ namespace Garden.Bots
             catch (Exception ex) { Logger.Error($"stateSave failed: {ex.Message}"); }
         }
 
-        private object? StateLoad()
+        private object? StateLoad(Lua lua)
         {
             try
             {
                 if (!File.Exists(StatePath)) { return null; }
                 using var doc = JsonDocument.Parse(File.ReadAllText(StatePath));
-                return JsonToLua(doc.RootElement);
+                return JsonToLua(lua, doc.RootElement);
             }
             catch (Exception ex)
             {
@@ -256,27 +304,27 @@ namespace Garden.Bots
 
         // JSON object keys that parse as integers come back as numeric Lua keys,
         // so tables keyed by account number round-trip correctly.
-        private object? JsonToLua(JsonElement el)
+        private object? JsonToLua(Lua lua, JsonElement el)
         {
             switch (el.ValueKind)
             {
                 case JsonValueKind.Object:
                 {
-                    LuaTable t = NewTable();
+                    LuaTable t = NewTable(lua);
                     foreach (var prop in el.EnumerateObject())
                     {
                         object key = long.TryParse(prop.Name, out long n) ? n : prop.Name;
-                        t[key] = JsonToLua(prop.Value);
+                        t[key] = JsonToLua(lua, prop.Value);
                     }
                     return t;
                 }
                 case JsonValueKind.Array:
                 {
-                    LuaTable t = NewTable();
+                    LuaTable t = NewTable(lua);
                     long i = 1;
                     foreach (var item in el.EnumerateArray())
                     {
-                        t[i++] = JsonToLua(item);
+                        t[i++] = JsonToLua(lua, item);
                     }
                     return t;
                 }
@@ -288,12 +336,14 @@ namespace Garden.Bots
             }
         }
 
-        private LuaTable NewTable() => (LuaTable)_lua.DoString("return {}")[0];
+        // a table belongs to the state it was made in, so the state is always named
+        private static LuaTable NewTable(Lua lua) => (LuaTable)lua.DoString("return {}")[0];
 
         // The one place the script file becomes running code: at start and on every
-        // save. The text that is checked is the text that is run. A file that is
-        // refused (ScriptCheck) or does not compile changes nothing -- whatever was
-        // loaded before keeps running -- and that same content is not judged again.
+        // save. The text that is checked is the text that is run, and it runs in a
+        // state of its own. A file that is refused (ScriptCheck), does not compile
+        // or fails while loading changes nothing -- whatever was loaded before
+        // keeps running, untouched -- and that same content is not judged again.
         private bool LoadScript()
         {
             string text;
@@ -327,24 +377,30 @@ namespace Garden.Bots
                 return false;
             }
 
+            Lua fresh = NewState();
             try
             {
-                _lua.DoString(text, "@" + _scriptPath);   // "@": errors name the file and line, as DoFile's do
+                fresh.DoString(text, "@" + _scriptPath);   // "@": errors name the file and line, as DoFile's do
             }
             catch (Exception ex)
             {
+                fresh.Dispose();
                 _failedText = text;
-                Logger.Error($"Script load failed: {ex.Message}");
-                _roiDetector.LogEvent($"(engine) RELOAD FAILED: {ex.Message}");
+                string reason = TaskLoop.Reason(ex);
+                Logger.Error($"Script load failed: {reason}");
+                _roiDetector.LogEvent($"(engine) RELOAD FAILED: {reason}");
                 return false;
             }
 
             _failedText = null;
-            _main = _lua["main"] as LuaFunction;
-            if (_main == null)
+            Lua before = _lua;
+            _lua = fresh;
+            _taskLoop.Use(fresh);
+            before.Dispose();
+            if (!_taskLoop.HasTasks)
             {
-                Logger.Error("gardenbot.lua does not define a main() function");
-                _roiDetector.LogEvent("(engine) script has no main() -- nothing to run");
+                Logger.Error("gardenbot.lua does not define a tasks() function");
+                _roiDetector.LogEvent("(engine) script has no tasks() -- nothing to run");
             }
             return true;
         }
@@ -358,20 +414,20 @@ namespace Garden.Bots
         }
 
         // { {x=, y=, score=, clickX=, clickY=, read={area=text}}, ... } top to bottom
-        private LuaTable RoiFindAll(string name)
+        private LuaTable RoiFindAll(Lua lua, string name)
         {
             CheckAbort();
-            LuaTable list = NewTable();
+            LuaTable list = NewTable(lua);
             long i = 1;
             foreach (var m in _roiDetector.FindAllRoi(name, 32))
             {
-                LuaTable row = NewTable();
+                LuaTable row = NewTable(lua);
                 row["x"] = (long)m.X;
                 row["y"] = (long)m.Y;
                 row["score"] = m.Score;
                 row["clickX"] = (long)m.ClickX;
                 row["clickY"] = (long)m.ClickY;
-                LuaTable read = NewTable();
+                LuaTable read = NewTable(lua);
                 foreach (var kv in m.Readings) { read[kv.Key] = kv.Value; }
                 row["read"] = read;
                 list[i++] = row;
@@ -472,36 +528,45 @@ namespace Garden.Bots
                 if (_reloadPending) { ReloadScript(); }
                 var evalCode = Interlocked.Exchange(ref _pendingEval, null);
                 if (evalCode != null) { RunEval(evalCode); }
+                if (_showTasks)
+                {
+                    _showTasks = false;
+                    foreach (string line in _taskLoop.Describe()) { Console.WriteLine($"[tasks] {line}"); }
+                }
                 if (!_enabled) { Thread.Sleep(100); continue; }
-                // idle bot: hold between passes. Non-blocking on purpose -- the reload
+                // idle bot: hold between tasks. Non-blocking on purpose -- the reload
                 // and `lua` eval servicing above keep running while paused here.
                 if (_pauseRequested)
                 {
                     if (!_held)
                     {
                         _held = true;
-                        Console.WriteLine("[Garden] bot paused (between visits)");
-                        _roiDetector.LogEvent("(engine) PAUSED between visits");
+                        Console.WriteLine("[Garden] bot paused (between tasks)");
+                        _roiDetector.LogEvent("(engine) PAUSED between tasks");
                     }
                     Thread.Sleep(100);
                     continue;
                 }
                 if (_held) { _held = false; _roiDetector.LogEvent("(engine) RESUMED"); }
-                if (_main == null) { Thread.Sleep(500); continue; }   // no script loaded yet; LoadScript said why
-                _pollDepth = 0;   // a pass that unwound mid-poll (stop, error) can't leave it stuck
-                try { _main.Call(); }
-                catch (Exception ex)
+                _pollDepth = 0;   // a task that unwound mid-poll (stop, error) can't leave it stuck
+                TaskLoop.Pass pass = _taskLoop.Step(Judge);
+                if (pass == TaskLoop.Pass.Cancelled) { break; }
+                if (pass == TaskLoop.Pass.RanAndResting)
                 {
-                    if (HasInChain<OperationCanceledException>(ex)) { break; }
-                    if (HasInChain<BotStoppedException>(ex)) { /* bot stop: loop idles */ }
-                    else
-                    {
-                        Logger.Error($"Bot error: {ex.Message}");
-                        _roiDetector.LogEvent($"(engine) BOT ERROR: {ex.Message}");
-                    }
+                    // what the screen did on the way to the last failure
+                    string saved = PreserveVideo?.Invoke("task_failed") ?? "";
+                    if (saved != "") { Say($"video kept: {saved}"); }
                 }
                 Thread.Sleep(100);
             }
+        }
+
+        // what an exception out of a task's run means
+        private TaskOutcome? Judge(Exception ex)
+        {
+            if (HasInChain<OperationCanceledException>(ex)) { return null; }             // the engine is stopping
+            if (HasInChain<BotStoppedException>(ex)) { return TaskOutcome.Stopped; }     // `bot stop`
+            return TaskOutcome.Error;
         }
 
     }

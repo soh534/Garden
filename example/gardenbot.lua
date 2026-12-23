@@ -6,19 +6,29 @@
 --     roi record target      an ROI called "target"
 --     action record tap      an action called "tap" (one click)
 --
--- The engine calls main() over and over. Each pass looks at the screen as it
--- is now and acts on what it finds, so the script can start from any state.
--- Edits to this file are picked up while the engine runs.
+-- A script does not run a loop of its own. It issues tasks -- pieces of phone
+-- work -- and the engine decides when each one gets the phone. This script
+-- issues one task with no time of its own, so the engine runs it again and
+-- again. Edits to this file are picked up while the engine runs.
 
 local taps = 0
 
-function main()
-    -- doIf (stdlib): if the ROI is visible, replay the action at its click
-    -- point, wait, and return true
-    if doIf("target", "tap", 2000) then
-        taps = taps + 1
-        log("tapped target (" .. taps .. " so far)")
-        return
+-- One task: watch the screen for about a minute. Each look acts on what is
+-- there now, so it does not matter what the screen showed before.
+local function watch()
+    for look = 1, 60 do
+        -- doIf (stdlib): if the ROI is visible, replay the action at its click
+        -- point, wait, and return true
+        if doIf("target", "tap", 2000) then
+            taps = taps + 1
+            log("tapped target (" .. taps .. " so far)")
+        else
+            waitMs(1000)
+        end
     end
-    waitMs(500)
+end
+
+-- The engine asks for this list before every pick.
+function tasks()
+    task { name = "watch", run = watch }
 end

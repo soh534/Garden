@@ -169,6 +169,10 @@ namespace Garden
                     }
                     return true;
 
+                case "tasks":
+                    _frameManager.ShowTasks();
+                    return true;
+
                 case "lua":
                     int sp = command.IndexOf(' ');
                     if (sp >= 0 && sp + 1 < command.Length) { _frameManager.EvalLua(command.Substring(sp + 1)); }
@@ -223,6 +227,7 @@ namespace Garden
             Console.WriteLine("  bot start                   - Start the bot automation");
             Console.WriteLine("  bot stop                    - Stop the bot automation");
             Console.WriteLine("  bot pause | bot resume      - Hold at the next wait, mid-script / continue from that exact point");
+            Console.WriteLine("  tasks                       - Show the tasks the script has issued, and when each is due");
             Console.WriteLine("  help                        - Show this help message");
             Console.WriteLine("  quit                        - Exit application");
             Console.WriteLine();

@@ -95,7 +95,7 @@ Environment variables:
   [Quick start](#quick-start))
 - `TESSDATA_PREFIX` — directory holding `tessdata/` (`jpn` and `eng` are used)
 - `GARDEN_STATE_DIR` *(optional)* — where runtime state lives (`state.json`,
-  the detection log). Unset, it sits next to the script. Point it at a synced
+  `tasks.json`, the detection log). Unset, it sits next to the script. Point it at a synced
   folder (e.g. OneDrive) to share bot state between machines — data is
   durable and versioned; state is mutable runtime memory.
 
@@ -167,28 +167,72 @@ Typed into the console while running:
 | `scan on` / `scan off` | Toggle the background detection scan / overlay (default off) |
 | `bot start` / `bot stop` | Start/stop bot automation |
 | `bot pause` / `bot resume` | Hold at the next relative wait -- mid-script, Lua stack intact -- and continue from that exact statement. Never lands mid-action or inside a `waitUntil` poll; absolute time (schedule, `os.time()`) keeps running |
+| `tasks` | Show the tasks the script has issued: when each is due and how long it is expected to take |
 | `help` | Show command help |
 | `quit` | Exit |
 
 ## Scripting
 
-The bot runs a `main()` function from your Lua script in a poll loop. A typical
-script is a flat cascade of independent `if roiVisible(...)` checks — each
-evaluated every pass, so the bot can pick up from any starting state. No state
-machine required.
+A script does not run a loop of its own. It **issues tasks** — pieces of phone
+work — from a function called `tasks()`, and the engine decides which task gets
+the phone. A task always runs to its own end: the engine never cuts one off.
 
 ```lua
-function main()
+local function checkIn()
     if roiVisible("some_button") then
         queueActionAt("tap", "some_button")   -- replay "tap" at the ROI's click point
         waitMs(1000)
     end
-    if roiVisible("some_icon") then
-        queueAction("swipe")                  -- replay "swipe" at its recorded position
+end
+
+local function playRound()
+    for look = 1, 30 do
+        if roiVisible("some_icon") then
+            queueAction("swipe")              -- replay "swipe" at its recorded position
+        end
         waitMs(1000)
     end
 end
+
+function tasks()
+    task { name = "check in",   at = lastDone("check in") + 24 * 3600, run = checkIn }
+    task { name = "play round", run = playRound }
+end
 ```
+
+| Field | Meaning | If left out |
+|-------|---------|-------------|
+| `name` | The kind of work, as the log calls it. Run lengths are kept under this name | required |
+| `run` | The function that does the work. Returning `false`, or an error, means it failed | required |
+| `at` | When it should start, in seconds as `os.time()` gives them | it has no time of its own and takes the phone when there is room |
+
+Inside a task, a typical script is a cascade of independent
+`if roiVisible(...)` checks, each acting on what the screen shows now — so the
+work can pick up from any state. No state machine required.
+
+**How the engine picks.** It asks `tasks()` for the list before every pick and
+never keeps it, so the list is always what the clock and the script's saved
+facts say right now.
+
+- A task whose time has come goes first, the earliest time first. If another
+  task is running it starts when that one ends — late, but nothing is ended to
+  make room.
+- A task with no time starts only if its expected length ends before the next
+  timed start. The expected length is measured: the longest of the task's last
+  10 runs, kept in `tasks.json` in the state folder. A task that has never run
+  has no figure yet, so its first run is the measurement.
+- A task that failed is still in the list, so it is started again. After 3
+  failures in a row nothing starts for 16 minutes, and the video of the attempt
+  is kept (`video_ring/saved/<time>_task_failed/`). Saving the script file ends
+  the rest.
+
+**Two rules the engine enforces** (each is an error, with the script line):
+
+1. `task` is called only inside `tasks()`. A running task cannot issue a task;
+   it changes the list only by saving facts that `tasks()` reads.
+2. `tasks()` cannot look at, touch or wait for the phone, or save. What
+   depends on the screen is decided inside a task; `tasks()` decides which
+   tasks exist, and when, from the clock and saved facts alone.
 
 ### Lua API (engine bindings)
 
@@ -209,6 +253,8 @@ end
 | `stateSave(table)` | Persist a Lua table as JSON, atomically (temp file + rename) |
 | `stateLoad()` → table\|nil | Load the persisted state (see the float caveat below) |
 | `saveVideoEvidence(tag)` → path | Copy the newest video-ring segments into `video_ring/saved/<time>_<tag>/` |
+| `task { name, run, at }` | Issue a task (only inside `tasks()`; see above) |
+| `lastDone(name)` → seconds | When the task of that name last ended successfully; `0` if it never has. Makes a recurring task: `at = lastDone("x") + period` |
 
 ### stdlib (engine-shipped Lua combinators)
 
@@ -222,11 +268,14 @@ primitives above. Action names are parameters, never assumptions:
 | `drainWhileVisible(roi, action, ms, tries)` → bool | Repeat an action while an ROI remains visible, up to `tries` times (default 20); false, with a log line, if it is still there |
 | `waitUntil(ms, fn)` | Poll `fn` until it returns non-nil, up to `ms` of real time; nil on timeout. `bot pause` never lands inside one |
 
-The script hot-reloads — edits are picked up live without restarting (note:
-script-local variables re-initialize on every reload). `roi_metadata.json`
-hot-reloads too, so thresholds, read-areas and languages take effect on the
-running engine. Both `quit` and `bot stop` cleanly unwind `main()` even from
-inside a loop (via a cancellation exception threaded through the bindings).
+The script hot-reloads — edits are picked up live, between tasks, without
+restarting. Every load runs in a fresh Lua state, so nothing of the version
+before lingers (script-local variables and globals start over); a file that is
+refused or fails while loading changes nothing, and the version before keeps
+running. `roi_metadata.json` hot-reloads too, so thresholds, read-areas and
+languages take effect on the running engine. Both `quit` and `bot stop` cleanly
+unwind a running task even from inside a loop (via a cancellation exception
+threaded through the bindings).
 
 ### Loops must end
 
@@ -357,6 +406,6 @@ own detection does not depend on it.
 - **Single-threaded ffmpeg decode (`-threads 1`)** — frame-threading buffers
   frames and adds latency proportional to thread count; single-threaded decode
   emits each frame immediately, keeping detection in lock-step with the phone.
-- **The `main()` loop lives in C#** — it is the one checkpoint where hot-reload
-  is applied between passes and where `quit`/`bot stop` can cancel. Don't move
-  the top-level loop into Lua.
+- **The loop that picks and runs tasks lives in C#** — it is the one checkpoint
+  where hot-reload is applied between tasks and where `quit`/`bot stop` can
+  cancel. A script never loops forever on its own.
