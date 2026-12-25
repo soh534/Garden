@@ -14,15 +14,17 @@ namespace Garden
     {
         private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
         private readonly string _imageSavePath;
+        private readonly Scripts _scripts;
         private readonly MouseEventRecorder _mouseRecorder;
         private readonly ActionPlayer _actionPlayer;
         private readonly ConcurrentQueue<ActionPlayer.MouseEvent> _actionQueue;
         private readonly RoiRecorder _roiRecorder;
         private readonly FrameManager _frameManager;
 
-        public CommandHandler(string imageSavePath, MouseEventRecorder mouseRecorder, ActionPlayer actionPlayer, ConcurrentQueue<ActionPlayer.MouseEvent> actionQueue, RoiRecorder roiRecorder, FrameManager frameManager)
+        public CommandHandler(string imageSavePath, Scripts scripts, MouseEventRecorder mouseRecorder, ActionPlayer actionPlayer, ConcurrentQueue<ActionPlayer.MouseEvent> actionQueue, RoiRecorder roiRecorder, FrameManager frameManager)
         {
             _imageSavePath = imageSavePath;
+            _scripts = scripts;
             _mouseRecorder = mouseRecorder;
             _actionPlayer = actionPlayer;
             _actionQueue = actionQueue;
@@ -77,7 +79,7 @@ namespace Garden
                             HandleRunActionCommand(command);
                             break;
                         case "list":
-                            _actionPlayer.ListActions();
+                            if (Working(out string listed)) { _actionPlayer.ListActions(listed); }
                             break;
                         case "remove":
                             HandleRemoveActionCommand(command);
@@ -174,9 +176,22 @@ namespace Garden
                     return true;
 
                 case "script":
-                    if (parts.Length == 1) { _frameManager.UseScript(null); }
-                    else if (verb == "use" && parts.Length == 3) { _frameManager.UseScript(parts[2]); }
-                    else { Console.WriteLine("Usage: script | script use <name>"); }
+                    if (parts.Length == 1)
+                    {
+                        _frameManager.ShowScripts();
+                    }
+                    else if (verb == "use" && parts.Length == 3)
+                    {
+                        if (!_scripts.Use(parts[2])) { Console.WriteLine($"[script] no script is called '{parts[2]}'"); }
+                        _frameManager.ShowScripts();
+                    }
+                    else if (verb == "new" && parts.Length == 3)
+                    {
+                        string? problem = _scripts.Create(parts[2]);
+                        if (problem != null) { Console.WriteLine($"[script] {problem}"); }
+                        else { Console.WriteLine($"[script] made {_scripts.LuaFile(parts[2])} -- it is the working script now"); }
+                    }
+                    else { Console.WriteLine("Usage: script | script use <name> | script new <name>"); }
                     return true;
 
                 case "lua":
@@ -202,26 +217,40 @@ namespace Garden
             }
         }
 
+        // The script that recording, editing and `lua` commands apply to. False,
+        // with a line saying so, when there is none.
+        private bool Working(out string script)
+        {
+            script = _scripts.Working ?? "";
+            if (script == "")
+            {
+                Console.WriteLine("No script to work on. Make one first: script new <name>");
+                return false;
+            }
+            return true;
+        }
+
         public static void ShowHelp()
         {
-            Console.WriteLine("\nAvailable commands:");
+            Console.WriteLine("\nAvailable commands (roi, action and lua apply to the working script):");
             Console.WriteLine("  image save <filename.png>   - Save screenshot");
             Console.WriteLine("  action record <name>        - Start recording mouse clicks (linear)");
             Console.WriteLine("  action record path <name>   - Start recording mouse path");
             Console.WriteLine("  action reset                - Clear recorded events (stay recording)");
             Console.WriteLine("  action stop                 - Stop recording and save");
-            Console.WriteLine("  action replay <filename>    - Replay recorded clicks");
-            Console.WriteLine("  action list                 - List all actions");
+            Console.WriteLine("  action replay <name>        - Replay an action");
+            Console.WriteLine("  action list                 - List the working script's actions");
             Console.WriteLine("  action remove <name>        - Remove an action");
             Console.WriteLine("  roi record <name>           - Record an ROI and save it as <name>");
             Console.WriteLine("  roi record fixed <name>     - Record a fixed-location ROI (checked in place, no search)");
             Console.WriteLine("  script                      - List the scripts; * marks the working one");
-            Console.WriteLine("  script use <name>           - Choose the working script (the one `lua` runs in)");
+            Console.WriteLine("  script use <name>           - Choose the working script");
+            Console.WriteLine("  script new <name>           - Make a script: a folder with a starter file");
             Console.WriteLine("  lua <code>                  - Run Lua in the working script's live state (debug)");
             Console.WriteLine("  abort                       - Stop a running 'lua' eval");
             Console.WriteLine("  scan on | scan off          - Toggle the background detection scan / overlay");
             Console.WriteLine("  roi stop                    - Cancel ROI recording");
-            Console.WriteLine("  roi list                    - List all ROIs");
+            Console.WriteLine("  roi list                    - List the working script's ROIs");
             Console.WriteLine("  roi remove <roi_name>       - Remove an ROI and its image");
             Console.WriteLine("  roi rename <old> <new>      - Rename an ROI (image + metadata)");
             Console.WriteLine("  roi fixed <name>            - Toggle an ROI's fixedLocation flag");
@@ -268,8 +297,16 @@ namespace Garden
             var parts = command.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length == 3)
             {
-                string filename = parts[2].Trim();
-                _actionPlayer.QueueReplay(filename);
+                string name = parts[2].Trim();
+                if (!Working(out string script)) { return; }
+                try
+                {
+                    _actionPlayer.QueueReplay(script, name);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    Console.WriteLine(ex.Message);
+                }
             }
             else
             {
@@ -282,7 +319,7 @@ namespace Garden
             var parts = command.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length == 3)
             {
-                _actionPlayer.RemoveAction(parts[2].Trim());
+                if (Working(out string script)) { _actionPlayer.RemoveAction(script, parts[2].Trim()); }
             }
             else
             {

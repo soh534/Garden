@@ -174,7 +174,7 @@ namespace Garden
                 if (_episode && nowTicks - _lastPacketTicks > 2 * Stopwatch.Frequency)
                 {
                     _episode = false;
-                    _recorder($"(engine) stream lag episode ended with the stream going idle (peak {_episodePeak / 1000:F1}s over {(DateTime.Now - _episodeStart).TotalSeconds:F0}s)");
+                    _recorder($"stream lag episode ended with the stream going idle (peak {_episodePeak / 1000:F1}s over {(DateTime.Now - _episodeStart).TotalSeconds:F0}s)");
                 }
             }
         }
@@ -220,7 +220,7 @@ namespace Garden
                 _episode = true;
                 _episodePeak = _lagMax;
                 _episodeStart = _bucketWall;
-                _recorder($"(engine) stream lag {_lagMax / 1000:F1}s -- this second the packet reader waited on the phone {_waitMs:F0}ms, wrote the ring {_ringMs:F0}ms, was blocked writing into ffmpeg {_ffmpegMs:F0}ms");
+                _recorder($"stream lag {_lagMax / 1000:F1}s -- this second the packet reader waited on the phone {_waitMs:F0}ms, wrote the ring {_ringMs:F0}ms, was blocked writing into ffmpeg {_ffmpegMs:F0}ms");
             }
             else if (_episode)
             {
@@ -228,7 +228,7 @@ namespace Garden
                 if (_lagMax < EpisodeCloseMs)
                 {
                     _episode = false;
-                    _recorder($"(engine) stream lag cleared (peak {_episodePeak / 1000:F1}s over {(_bucketWall - _episodeStart).TotalSeconds:F0}s)");
+                    _recorder($"stream lag cleared (peak {_episodePeak / 1000:F1}s over {(_bucketWall - _episodeStart).TotalSeconds:F0}s)");
                 }
             }
         }

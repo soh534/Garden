@@ -1,7 +1,7 @@
 # Tasks: one phone, many scripts
 
-Design draft. Steps 1 and 2 of "Steps" are built: tasks and the scheduler, and
-the phone script around every task. "Built so far" at the end says exactly
+Design draft. Steps 1 to 3 of "Steps" are built: tasks and the scheduler, the
+phone script around every task, and a folder per script. "Built so far" at the end says exactly
 what exists. Everything else in this document is not built yet.
 
 ## The idea
@@ -228,7 +228,7 @@ GARDEN_DATA/
   phone/
     phone.lua
     rois/          lock screen, home screen, recent apps, one image per app to open
-    actions/       tap, back, swipes
+    actions/       the phone's own swipes
   farm/
     farm.lua
     rois/
@@ -243,8 +243,13 @@ GARDEN_DATA/
   folder is the whole deployment: there is no list to edit.
 - Each script runs in its own Lua state, so two scripts can both define
   `login()` and both have an image called `okbutton`.
-- A script sees its own images and actions, and the phone's. A name cannot
-  exist in both: recording it is refused.
+- A script sees its own images and actions and no others, so a name lives in
+  exactly one place and a script folder is complete on its own. Asking for a
+  name the script does not have is an error at the script line, never "not
+  visible".
+- The two plain gestures every script needs come with the engine instead of
+  being recorded into each folder: `tap` (a short press at a place) and `back`
+  (the BACK key). A recording cannot take either name.
 - Saved facts and logs: one folder per script, under the state folder (below).
 - The shared helpers (`doIf`, `waitUntil`, ...) load into every script.
 - Saving a script file reloads that script only, between tasks.
@@ -282,27 +287,33 @@ folder: one folder per script. There are no per-script settings.
 
 ```
 GARDEN_STATE_DIR/
-  farm/      state.json   log   log.old
-  game/      state.json   log   log.old
-  phone/     log
-  engine/    log
+  log.txt   log.old.txt   tasks.json          the engine's own
+  farm/      state.json   log.txt   log.old.txt
+  game/      state.json   log.txt   log.old.txt
+  phone/     log.txt
 ```
 
-- **A line goes to the log of whoever has the phone at that moment.** While a
-  task runs, that is its script: its own messages, its image checks, and
-  anything the engine notices meanwhile (a frozen video, a reload).
-- Between tasks, the phone script's lines go to `phone/log`, and the engine's
-  own lines (what it picked, what is planned next, each task's start, end,
-  duration and result) go to `engine/log`.
-- Every line is written once. `engine/log` is the timeline of the whole phone;
-  a script's log is the full detail of its own tasks.
+The engine's own files sit at the top of the state folder, so no script name
+is reserved for them.
+
+- **A script's lines go to its own log**: its messages and its image checks,
+  whichever of its functions is running (a task, or the phone script's
+  `home()` and `open()` around it).
+- The engine's own lines (what it picked, what is planned next, each task's
+  start, end, duration and result) go to the engine's log.
+- What the engine merely notices (a frozen video, a reload, a pause) goes to
+  the log of whoever has the phone at that moment, and to its own while
+  nobody has.
+- Every line is written once. The engine's log is the timeline of the whole
+  phone; a script's log is the full detail of its own tasks.
 - Each log rotates by its own size, so a busy script cannot push another
   script's history out.
 
 ## Making a new script
 
-The console always has one **working script**, shown in the prompt. Every
-recording and editing command applies to it.
+The console always has one **working script**. Every recording and editing
+command applies to it. (Shown in the prompt in the sketch below; the console
+has no prompt yet, so `script` shows which one it is.)
 
 ```
 > script new game            creates game/ with a starter game.lua
@@ -365,9 +376,9 @@ to the phone script because those screens are the phone's, not any one app's.
 |---|---|---|
 | script path and name | `Runner`, `LuaBot` (load, file watcher, reload, messages), README, `example/`, `setup.ps1` | all move to "one folder per script" |
 | `main()` | `LuaBot.Run` | replaced by the scheduler |
-| image and action folders | `Runner`, `RoiDetector`, `RoiRecorder`, `ActionPlayer`, the `ocr`/`roi`/`action` console commands | use the working script's folder; lookups see the script's folder and `phone/` |
+| image and action folders | `Runner`, `RoiDetector`, `RoiRecorder`, `ActionPlayer`, the `ocr`/`roi`/`action` console commands | use the working script's folder; a lookup sees the asking script's folder only |
 | saved facts | `LuaBot` state path, `GARDEN_STATE_DIR` | `<script>/state.json` under the state folder |
-| the flight recorder (one file) | `RoiDetector` (writes it), anyone reading it | one log per script plus `engine/log`; a line goes to whoever has the phone |
+| the flight recorder (one file) | `RoiDetector` (writes it), anyone reading it | one log per script plus the engine's own |
 | `bot ...`, `lua ...`, `bot.autoStart` | console, config | apply to the scheduler; `lua` names a script |
 
 A rig runs the scheduler on random task piles with a virtual clock and
@@ -415,12 +426,22 @@ of all after starting, and again before anything else whenever the last
 `home()` did not return true. `pressHome()` exists in the phone script only.
 `script` and `script use <name>` choose the script `lua` runs in.
 
+Step 3. Each script's images (`<script>/rois`, with the whole-screen frame each
+was cut from in `rois/frames`) and actions (`<script>/actions`) are its own:
+every word that names one means the asking script's, and a name it does not
+have is an error. `tap` and `back` come with the engine. One log per script and
+the engine's own, each rotating by its own size. The console's `roi`, `action`
+and `lua` commands and the overlay scan apply to the working script;
+`script new <name>` makes a script. One class (`Scripts`) answers which scripts
+exist and where each one's files are; everything else asks it.
+
 Not built, though described above:
 
-- Images and actions per script: `rois/` and `actions/` are still one shared
-  set of names, so the image that opens an app is simply the image named after
-  its script.
-- One log per script, and recording commands that follow the working script.
+- The working script shown in the prompt, and the scheduler holding between
+  tasks while a recording is in progress.
+- The check that lists every image and action name a script uses that has no
+  recording yet, and the screen size stated per image folder. A missing name
+  is found when it is reached, not before.
 - `home()` does not check that no app is left running behind the home screen.
   It closes the app that is in front.
 - Logging two timed tasks that ask for overlapping times ahead of time.
@@ -457,10 +478,5 @@ Choices made while building that are still the owner's to change:
   turn.
 - Screens that several apps share (for example an account chooser): where
   that code and its images live.
-- Whether a script should see only its own folder, not also `phone/`. With
-  the home screen owned by the phone script an app script has no need of the
-  phone's images, and one folder means a name can never exist in two places.
-  It leaves the plain gestures every script uses (tap, back): they would come
-  with the engine instead of being copied into each folder.
 - Whether another phone of the same screen size shows identical pixels. Not
   tested.

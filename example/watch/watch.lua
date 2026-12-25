@@ -3,11 +3,13 @@
 -- A script is a folder holding a Lua file of its own name: this one is the
 -- script "watch". Before each of its tasks the phone script (../phone) brings
 -- up the home screen and opens this script's app by tapping the image called
--- "watch"; afterwards it goes back to the home screen. Record the two things
--- this script names, inside the app (see "Quick start" in the README):
+-- "watch"; afterwards it goes back to the home screen. Record the one thing
+-- this script names, inside the app and into this script (`script use watch`;
+-- see "Quick start" in the README):
 --
 --     roi record target      an ROI called "target"
---     action record tap      an action called "tap" (one click)
+--
+-- "tap" comes with the engine and needs no recording.
 --
 -- A script does not run a loop of its own. It issues tasks -- pieces of phone
 -- work -- and the engine decides when each one gets the phone. This script

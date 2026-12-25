@@ -31,9 +31,11 @@ namespace Garden
             string configPath = Path.Combine(AppContext.BaseDirectory, "config.json");
             ConfigManager configManager = new(configPath);
 
+            // the engine's own files: screenshots, the video ring, OCR debug crops
             string imageSavePath  = Path.Combine(dataRoot, "images");
-            string actionSavePath = Path.Combine(dataRoot, "actions");
-            string roiSavePath    = Path.Combine(dataRoot, "rois");
+            // everything a script owns is in its own folder
+            Scripts scripts = new(dataRoot);
+            Logbook log = new(scripts.LogDir);
 
             if (!ScrcpyManager.IsAvailable())
             {
@@ -83,13 +85,13 @@ namespace Garden
                 }
             });
 
-            MouseEventRecorder mouseRecorder = new(actionSavePath);
-            ActionPlayer actionPlayer = new(actionSavePath, actionQueue);
-            RoiRecorder roiRecorder = new(roiSavePath, imageSavePath);
-            RoiDetector roiDetector = new(roiSavePath, imageSavePath, configManager.OcrLang);
+            MouseEventRecorder mouseRecorder = new(scripts);
+            ActionPlayer actionPlayer = new(scripts, actionQueue);
+            RoiRecorder roiRecorder = new(scripts);
+            RoiDetector roiDetector = new(scripts, log, imageSavePath, configManager.OcrLang);
 
-            LuaBot bot = new(dataRoot, roiDetector, actionPlayer);
-            FrameManager ssManager = new(imageSavePath, bot, mouseRecorder, actionPlayer, roiRecorder, roiDetector, windowPosManager, scrcpyManager, gardenServer);
+            LuaBot bot = new(scripts, log, roiDetector, actionPlayer);
+            FrameManager ssManager = new(imageSavePath, scripts, log, bot, mouseRecorder, actionPlayer, roiRecorder, roiDetector, windowPosManager, scrcpyManager, gardenServer);
 
             // Same as typing `bot start`: the flag is read by the bot loop, which
             // ProcessFrames only launches once the capture is live -- so arming it

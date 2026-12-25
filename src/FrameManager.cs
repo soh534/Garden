@@ -23,6 +23,8 @@ namespace Garden
         private readonly WindowPositionManager _windowPosManager;
 
         private readonly string _imageSavePath;
+        private readonly Scripts _scripts;
+        private readonly Logbook _log;
         private NetworkStream _videoStream;                // per-session: swapped by RebuildSession
         private readonly VideoRing _videoRing;
         private readonly int _phoneWidth;
@@ -67,15 +69,17 @@ namespace Garden
         public void ResumeBot()  { _bot.Resume(); }
         public void EvalLua(string code) => _bot.Eval(code);
         public void ShowTasks() => _bot.ShowTasks();
-        public void UseScript(string? name) => _bot.UseScript(name);
+        public void ShowScripts() => _bot.ShowScripts();
         public void AbortLua() => _bot.AbortEval();
         public void SetScanEnabled(bool on) => _roiDetector.SetScanEnabled(on);
         public bool ScanEnabled => _roiDetector.ScanEnabled;
         public void OcrRead(string path, string? lang) => _roiDetector.OcrRead(path, lang);
 
-        public FrameManager(string imageSavePath, LuaBot bot, MouseEventRecorder mouseRecorder, ActionPlayer actionPlayer, RoiRecorder roiRecorder, RoiDetector roiDetector, WindowPositionManager windowPosManager, ScrcpyManager scrcpyManager, ScrcpyManager.GardenServer gardenServer)
+        public FrameManager(string imageSavePath, Scripts scripts, Logbook log, LuaBot bot, MouseEventRecorder mouseRecorder, ActionPlayer actionPlayer, RoiRecorder roiRecorder, RoiDetector roiDetector, WindowPositionManager windowPosManager, ScrcpyManager scrcpyManager, ScrcpyManager.GardenServer gardenServer)
         {
             _imageSavePath    = imageSavePath;
+            _scripts          = scripts;
+            _log              = log;
             _bot              = bot;
             _mouseRecorder    = mouseRecorder;
             _actionPlayer     = actionPlayer;
@@ -88,7 +92,7 @@ namespace Garden
             _phoneWidth       = gardenServer.PhoneWidth;
             _phoneHeight      = gardenServer.PhoneHeight;
             _videoRing        = new VideoRing(imageSavePath);
-            _timing           = new CaptureTiming(imageSavePath, roiDetector.LogEvent);
+            _timing           = new CaptureTiming(imageSavePath, log.Noticed);
             bot.PreserveVideo = tag => _videoRing.Preserve(tag);
         }
 
@@ -171,7 +175,7 @@ namespace Garden
                 if (!token.IsCancellationRequested && gen == _sessionGen)
                 {
                     Logger.Error($"VideoStreamLoop error: {e.Message}");
-                    _roiDetector.LogEvent($"(engine) VIDEO STREAM DIED: {e.Message} -- rebuilding session");
+                    _log.Noticed($"VIDEO STREAM DIED: {e.Message} -- rebuilding session");
                     _streamDead = true;
                 }
             }
@@ -207,7 +211,7 @@ namespace Garden
                 if (!token.IsCancellationRequested && gen == _sessionGen)
                 {
                     Console.WriteLine($"[Garden] VideoDecodeLoop error: {e.Message}");
-                    _roiDetector.LogEvent($"(engine) VIDEO DECODE DIED: {e.Message} -- rebuilding session");
+                    _log.Noticed($"VIDEO DECODE DIED: {e.Message} -- rebuilding session");
                     _streamDead = true;
                 }
             }
@@ -240,14 +244,14 @@ namespace Garden
             if ((DateTime.UtcNow - _lastRebuildTry).TotalSeconds < 30) { return; }
             _lastRebuildTry = DateTime.UtcNow;
             _sessionGen++;   // retire the old pumps NOW so their teardown EOFs don't log as new deaths
-            _roiDetector.LogEvent("(engine) rebuilding capture session...");
+            _log.Noticed("rebuilding capture session...");
             try { _server.Dispose(); } catch { }
             try { if (_ffmpeg != null && !_ffmpeg.HasExited) { _ffmpeg.Kill(); } _ffmpeg?.Dispose(); } catch { }
             try { _ffmpegOutputClient?.Dispose(); } catch { }
             var server = _scrcpy.StartGardenServer();      // sweeps the dead phone-side server + retried handshake
             if (server == null)
             {
-                _roiDetector.LogEvent("(engine) capture session rebuild FAILED (handshake) -- retrying in 30s");
+                _log.Noticed("capture session rebuild FAILED (handshake) -- retrying in 30s");
                 return;
             }
             _server = server;
@@ -255,12 +259,12 @@ namespace Garden
             InputManager.Initialize(server.ControlStream, server.PhoneWidth, server.PhoneHeight);
             if (!StartSession(token))
             {
-                _roiDetector.LogEvent("(engine) capture session rebuild FAILED (ffmpeg) -- retrying in 30s");
+                _log.Noticed("capture session rebuild FAILED (ffmpeg) -- retrying in 30s");
                 return;
             }
             _streamDead = false;
             InputWatch.Reset();
-            _roiDetector.LogEvent("(engine) capture session REBUILT -- stream restored");
+            _log.Noticed("capture session REBUILT -- stream restored");
         }
 
         // Sample an on-screen ROI's score for ~3s (sweeps animation phases), then
@@ -268,17 +272,23 @@ namespace Garden
         // (absent-cluster starts ~0.20) and floored at the global default.
         public void TuneRoi(string name)
         {
+            string? script = _scripts.Working;      // the script it began in, whatever is chosen meanwhile
+            if (script == null || !_roiDetector.Has(script, name))
+            {
+                Console.WriteLine(script == null ? "roi tune: there is no script" : $"roi tune: {script} has no image called '{name}'");
+                return;
+            }
             Task.Run(() =>
             {
                 var scores = new List<double>();
                 for (int i = 0; i < 30; i++)
                 {
-                    _roiDetector.TryFindRoi(name, out var info);
-                    if (info.RoiName == null)
+                    if (!_roiDetector.Has(script, name))
                     {
-                        Console.WriteLine($"roi tune: '{name}' not found");
+                        Console.WriteLine($"roi tune: '{name}' is gone");
                         return;
                     }
+                    _roiDetector.TryFindRoi(script, name, out var info);
                     scores.Add(info.Score);
                     Thread.Sleep(100);
                 }
@@ -290,7 +300,7 @@ namespace Garden
                 }
                 double t = Math.Max(Math.Min(worst * 3, 0.05), RoiDetector.TemplateThreshold);
                 Console.WriteLine($"roi tune: sampled {scores.Count} frames, score {scores.Min():F4}-{worst:F4}");
-                _roiRecorder.SetThreshold(name, t);
+                _roiRecorder.SetThreshold(name, t, script);
             });
         }
 
@@ -334,6 +344,8 @@ namespace Garden
                 lock (_videoFrameLock) { firstVideoFrame = _latestVideoFrame?.Clone(); }
                 if (firstVideoFrame == null) Thread.Sleep(10);
             }
+            // the detector has the phone's first picture before the bot's first look
+            _roiDetector.SetFrame(firstVideoFrame);
 
             Cv2.NamedWindow("Captured Frame", WindowFlags.AutoSize);
             using var displayFirst = new Mat();
@@ -343,7 +355,7 @@ namespace Garden
             Cv2.WaitKey(1);
             _windowPosManager.PositionAndAdvance(Win32Api.FindWindow(null, "Captured Frame"));
 
-            var commandHandler = new CommandHandler(_imageSavePath, _mouseRecorder, _actionPlayer, actionQueue, _roiRecorder, this);
+            var commandHandler = new CommandHandler(_imageSavePath, _scripts, _mouseRecorder, _actionPlayer, actionQueue, _roiRecorder, this);
 
             Task botTask = Task.Run(() => _bot.Run(token));
             Task controlTask = Task.Run(() => ControlLoop(token));
@@ -366,7 +378,7 @@ namespace Garden
                         // whole recovery run.
                         if (InputWatch.WaitingTicks(Stopwatch.GetTimestamp()) > 30 * Stopwatch.Frequency)
                         {
-                            _roiDetector.LogEvent("(engine) VIDEO STALLED (input sent, no frame followed) -- rebuilding session");
+                            _log.Noticed("VIDEO STALLED (input sent, no frame followed) -- rebuilding session");
                             _streamDead = true;
                         }
                     }
@@ -527,13 +539,14 @@ namespace Garden
         private void DrawDetectedRois(Mat frame, RoiDetector.DetectionSnapshot snapshot)
         {
             int colorIdx = 0;
+            string? scanned = snapshot.LatestScores.Count == 0 ? null : _scripts.Working;   // the scan sweeps the working script
             foreach (var kv in snapshot.LatestScores)
             {
                 string name = kv.Key;
                 RoiDetector.RoiScanResult r = kv.Value;
                 if (!r.Detected) { continue; }
                 Scalar color = DetectedColors[colorIdx++ % DetectedColors.Length];
-                Mat? roiMat = _roiDetector.GetRoiMat(name);
+                Mat? roiMat = scanned == null ? null : _roiDetector.GetRoiMat(scanned, name);
                 if (roiMat == null) { continue; }
                 var (dispCx, dispCy) = InputManager.PhoneToDisplay(r.CenterX, r.CenterY, frame.Width, frame.Height);
                 var (dispW, dispH)   = InputManager.PhoneToDisplay(roiMat.Width, roiMat.Height, frame.Width, frame.Height);

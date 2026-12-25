@@ -59,29 +59,34 @@ everything specific to what you automate lives in one data folder
 
 ```
 GARDEN_DATA/
-  phone/phone.lua        the phone script: the lock screen, the home screen, opening an app
-  watch/watch.lua        a script: one app's work (any folder holding a Lua file of its own name)
-  rois/                  ROI templates (.png) + roi_metadata.json
-  actions/               recorded touch actions (.json)
-  images/                screenshots, the video ring, OCR debug crops
+  phone/                 the phone script: the lock screen, the home screen, opening an app
+    phone.lua
+    rois/                its ROI templates (.png) + roi_metadata.json
+    actions/             its recorded touch actions (.json)
+  watch/                 a script: one app's work
+    watch.lua
+    rois/
+    actions/
+  images/                the engine's own: screenshots, the video ring, OCR debug crops
 ```
 
-A **script** is a folder holding a Lua file of its own name; adding the folder
-is the whole deployment. The engine creates the other folders as you record.
-To try it:
+A **script** is a folder holding a Lua file of its own name, and everything it
+uses is inside that folder: adding the folder is the whole deployment, and a
+folder can be handed to someone else as it is. The engine creates `rois/` and
+`actions/` as you record. To try it:
 
 1. Copy [`example/`](example/) somewhere and answer `setup.ps1`'s
    `GARDEN_DATA` prompt with that copy.
 2. Connect the phone and run `dotnet run` from `src`. Two windows open: the
    scrcpy mirror and the capture window.
-3. With the phone on its home screen, type `roi record home` and drag a box
-   around something that is only there. Then `roi record watch`: a box around
-   the icon of the app to automate, and a click on the icon.
-4. Type `action record tap`, click once in the mirror window, then type
-   `action stop`.
-5. Open the app by hand, type `roi record target`, drag a box around something
-   in it, then click the point inside it that should be tapped.
-6. Type `bot start`. The bot goes to the home screen, opens the app, taps
+3. Type `script use phone`. With the phone on its home screen, type
+   `roi record home` and drag a box around something that is only there. Then
+   `roi record watch`: a box around the icon of the app to automate, and a
+   click on the icon.
+4. Type `script use watch`. Open the app by hand, type `roi record target`,
+   drag a box around something in it, then click the point inside it that
+   should be tapped.
+5. Type `bot start`. The bot goes to the home screen, opens the app, taps
    `target` whenever it is on screen for a minute, goes back to the home
    screen, and starts over.
 
@@ -93,7 +98,7 @@ or console (their debug output goes to a temp folder, never the live recorder):
 
 ```powershell
 Garden.exe --ocr-read <png|dir> [lang]   # OCR each crop exactly as a read-area would
-Garden.exe --find-all <roi> <png|dir>    # every match of an ROI per frame, with its reads
+Garden.exe --find-all <script> <roi> <png|dir>   # every match of one of a script's ROIs per frame, with its reads
 ```
 
 Environment variables:
@@ -102,7 +107,7 @@ Environment variables:
   [Quick start](#quick-start))
 - `TESSDATA_PREFIX` — directory holding `tessdata/` (`jpn` and `eng` are used)
 - `GARDEN_STATE_DIR` *(optional)* — where runtime state lives (each script's
-  `<script>/state.json`, `tasks.json`, the detection log). Unset, it is the data folder. Point it at a synced
+  `<script>/state.json` and `<script>/log.txt`, the engine's `tasks.json` and `log.txt`). Unset, it is the data folder. Point it at a synced
   folder (e.g. OneDrive) to share bot state between machines — data is
   durable and versioned; state is mutable runtime memory.
 
@@ -143,14 +148,16 @@ To change one, copy `config.example.json` to `config.json` and edit:
 
 ## Interactive commands
 
-Typed into the console while running:
+Typed into the console while running. `roi`, `action` and `lua` apply to the
+**working script**: the one chosen with `script use`, at first the first by
+name.
 
 | Command | Description |
 |---------|-------------|
 | `roi record <name>` | Record an ROI by dragging a box on the capture window |
 | `roi record fixed <name>` | Record a fixed-location ROI (matched in place, no search — for small/ambiguous targets) |
 | `roi stop` | Cancel ROI recording |
-| `roi list` | List all ROIs |
+| `roi list` | List the working script's ROIs |
 | `roi remove <name>` | Delete an ROI and its image |
 | `roi rename <old> <new>` | Rename an ROI (image + metadata) |
 | `roi fixed <name>` | Toggle an ROI's fixed-location flag |
@@ -166,10 +173,11 @@ Typed into the console while running:
 | `action reset` | Clear the current recording buffer |
 | `action stop` | Stop recording and save |
 | `action replay <name>` | Replay a saved action |
-| `action list` | List all actions |
+| `action list` | List the working script's actions |
 | `action remove <name>` | Delete an action |
 | `image save <file.png>` | Save a screenshot of the current frame |
-| `script` / `script use <name>` | List the scripts / choose the working script, the one `lua` runs in (at first: the first by name) |
+| `script` / `script use <name>` | List the scripts / choose the working script |
+| `script new <name>` | Make a script: a folder with a starter file. It becomes the working script |
 | `lua <code>` | Run Lua in the working script's live state (REPL; runs on the bot thread, between tasks) |
 | `abort` | Cancel a running `lua` eval |
 | `scan on` / `scan off` | Toggle the background detection scan / overlay (default off) |
@@ -236,9 +244,19 @@ scripts' saved facts say right now.
 
 **Several scripts, one phone.** Every folder in the data folder that holds a
 Lua file of its own name is a script (`farm/farm.lua` is the script `farm`).
-Each runs in a Lua state of its own, so two scripts can use the same function and
-task names without meeting, and each has its own saved facts. (Images and
-actions are still one shared set of names.) Which scripts exist is answered by looking in the folder: there is no
+Each runs in a Lua state of its own and sees only its own images
+(`farm/rois`) and actions (`farm/actions`), so two scripts can both define
+`login()` and both have an image called `okbutton` without meeting; each has
+its own saved facts and its own log.
+
+**A name that does not exist is an error.** Asking for an image or action the
+script does not have stops the task with an error naming the script line and
+the name; it never reads as "not visible". A typo or a misplaced file is seen
+the first time it is reached.
+
+**Two actions come with the engine** and need no recording, in every script:
+`tap` (a short press; use it with a place, `queueActionAt("tap", roi)`) and
+`back` (the Android BACK key). A recording cannot take either name. Which scripts exist is answered by looking in the folder: there is no
 list to edit, and a folder added or removed while the engine runs is picked up.
 
 **The phone script.** The script called `phone` owns the phone's own screens.
@@ -258,7 +276,8 @@ end
 `home()`, then `open(<the task's script>)`, then the task, then `home()` again
 — however the task ended. So a task begins on its app's first screen and an
 app script holds nothing about the lock screen, the home screen or closing
-apps; the image that opens an app is recorded under the script's name. No task
+apps; the image that opens an app is recorded in the phone script, under the
+app script's name. No task
 starts from a screen that has not been seen: if `home()` does not return true,
 nothing starts, and it counts as a failure of the phone script (3 in a row:
 nothing starts for 16 minutes). If `open` does not return true the task is not
@@ -278,12 +297,12 @@ only in the phone script.
 | Function | Description |
 |----------|-------------|
 | `roiVisible(name)` → bool | True if the ROI is currently detected (also runs its OCR read-areas) |
-| `queueAction(name)` | Replay an action at its recorded coordinates |
-| `queueActionAt(name, roi)` | Replay an action offset to the ROI's click point |
+| `queueAction(name)` | Replay an action at its recorded coordinates (`"back"`: the BACK key) |
+| `queueActionAt(name, roi)` | Replay an action offset to the ROI's click point (`"tap"`: a tap there) |
 | `roiFindAll(name)` → list | Every place the ROI matches, top to bottom: `{x, y, score, clickX, clickY, read = {area = text}}`, each with its read-areas OCR'd **at that match** — for lists of repeated rows |
 | `queueActionAtPoint(name, x, y)` | Replay an action offset to an arbitrary point (e.g. a `roiFindAll` match's click point) |
 | `getRoiScore(name)` → number | Raw match score (lower = better match) |
-| `getOcrInt(key)` → int | Digits of the last OCR read of `"roiName/areaName"`; −1 if no digits or never read |
+| `getOcrInt(key)` → int | Digits of this script's last OCR read of `"roiName/areaName"`; −1 if no digits or never read |
 | `getOcrStr(key)` → string | The raw OCR text (for mixed text such as dates) |
 | `waitMs(ms)` | Block the bot thread (cancellable by `quit`/`bot stop`/`abort`) |
 | `queueWait(ms)` | Enqueue a pause in the action queue |
@@ -394,15 +413,27 @@ them by their true value, and run `ocr read <dir> [lang]`. Every keyed read
 also drops what Tesseract saw (gray over binary, tagged `@lang=result`) into
 `images/ocr_ring/` — 64 slots, so read soon after the event.
 
-## Detection flight recorder
+## Logs
+
+```
+GARDEN_STATE_DIR/
+  log.txt              the engine: what it picked, what comes next, each task's start, end and result
+  tasks.json
+  farm/   log.txt   state.json     a script: what it said and what it saw
+  phone/  log.txt
+```
 
 Every `roiVisible` result (HIT/miss + score) and every `log()` line is appended
-to `roi_detections.log` alongside `state.json` — the bot's decision trail.
+to the log of the script that asked — its decision trail. The engine's own
+decisions go to the engine's log, which is the timeline of the whole phone.
+What the engine merely notices (a stalled video, a reload, a pause) goes to
+the log of whoever has the phone at that moment. Every line is written once.
+
 Consecutive repeats of the same (roi, outcome) collapse into a `repeated xN`
-line so poll loops don't flush real history. The file rotates at 8MB into
-`roi_detections.old` (weeks of history); a blocked rotation is logged, never
-fatal. Read this first when the bot misbehaves — the answer is usually already
-on disk.
+line so poll loops don't flush real history. Each log rotates at 8MB into
+`log.old.txt` (weeks of history), so a busy script cannot push another's
+history out; a blocked rotation is logged, never fatal. Read these first when
+the bot misbehaves — the answer is usually already on disk.
 
 ## Video ring
 
@@ -438,9 +469,10 @@ own detection does not depend on it.
 - **Fixed-location ROIs** — for small or ambiguous targets, record with
   `roi record fixed`: the template is matched only at its recorded position,
   eliminating false positives from whole-frame search. Position is identity.
-- **Input types** — left-click replays as a phone touch event; right-click
-  replays as an Android `BACK` key. Both go directly through the scrcpy control
-  socket. Gestures (swipes, holds) must be recorded with `action record path` —
+- **Input types** — in a recording, left-click replays as a phone touch event
+  and right-click as an Android `BACK` key; the engine's own `tap` and `back`
+  are the same two without a recording. All go directly through the scrcpy
+  control socket. Gestures (swipes, holds) must be recorded with `action record path` —
   linear recordings carry no movement events and won't register as gestures.
 - **Single-threaded ffmpeg decode (`-threads 1`)** — frame-threading buffers
   frames and adds latency proportional to thread count; single-threaded decode

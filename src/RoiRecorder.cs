@@ -30,8 +30,12 @@ namespace Garden
             }
         }
 
-        private readonly string _saveDirectory;
-        private readonly string _imageSaveDirectory;
+        // The working script's image folders, as they were when the command in
+        // hand began: a recording that spans prompts stays in the script it
+        // started in.
+        private readonly Scripts _scripts;
+        private string _saveDirectory = "";          // <script>/rois
+        private string _imageSaveDirectory = "";     // <script>/rois/frames: the whole screen each image was cut from
         private readonly BlockingCollection<string> _promptInput = new();
         private readonly CancellationTokenSource _cts = new();
         private int _startX, _startY;
@@ -55,10 +59,9 @@ namespace Garden
         public bool IsPrompting => _isPrompting;
         public void FeedInput(string input) => _promptInput.Add(input);
 
-        public RoiRecorder(string saveDirectory, string imageSaveDirectory) : base(WindowType.CapturedFrame)
+        public RoiRecorder(Scripts scripts) : base(WindowType.CapturedFrame)
         {
-            _saveDirectory = saveDirectory;
-            _imageSaveDirectory = imageSaveDirectory;
+            _scripts = scripts;
             new Thread(WorkerLoop) { IsBackground = true, Name = "RoiRecorder.Worker" }.Start();
         }
 
@@ -108,8 +111,29 @@ namespace Garden
             catch (OperationCanceledException) { }
         }
 
+        // Every command applies to the working script (or the one named). False,
+        // with a line saying so, when there is none.
+        private bool Enter(string? script = null)
+        {
+            if (_isRecording || _isPrompting)
+            {
+                return true;     // the recording in hand keeps the folders it began with
+            }
+            script ??= _scripts.Working;
+            if (script == null)
+            {
+                Console.WriteLine("No script to work on. Make one first: script new <name>");
+                return false;
+            }
+            _saveDirectory = _scripts.RoiDir(script);
+            _imageSaveDirectory = _scripts.FrameDir(script);
+            Directory.CreateDirectory(_saveDirectory);
+            return true;
+        }
+
         public void StartRecording(string? name = null, bool fixedLocation = false)
         {
+            if (!Enter()) { return; }
             if (!_isRecording)
             {
                 _pendingName = name;
@@ -320,7 +344,7 @@ namespace Garden
             Cv2.ImWrite(filePath, roiMat);
             Console.WriteLine($"ROI saved to {filePath}");
             Directory.CreateDirectory(_imageSaveDirectory);
-            string framePath = Path.Combine(_imageSaveDirectory, $"frame_{roiName}.png");
+            string framePath = Path.Combine(_imageSaveDirectory, $"{roiName}.png");
             Cv2.ImWrite(framePath, fullFrame);
             Console.WriteLine($"Frame saved to {framePath}");
 
@@ -375,6 +399,7 @@ namespace Garden
 
         public void RemoveRoi(string roiName)
         {
+            if (!Enter()) { return; }
             string roiDataPath = Path.Combine(_saveDirectory, "roi_metadata.json");
 
             if (!File.Exists(roiDataPath))
@@ -398,7 +423,7 @@ namespace Garden
 
                     string imagePath = Path.Combine(_saveDirectory, $"{roiName}.png");
                     if (File.Exists(imagePath)) { File.Delete(imagePath); }
-                    string framePath = Path.Combine(_imageSaveDirectory, $"frame_{roiName}.png");
+                    string framePath = Path.Combine(_imageSaveDirectory, $"{roiName}.png");
                     if (File.Exists(framePath)) { File.Delete(framePath); }
                     Console.WriteLine($"Removed ROI '{roiName}'");
                 }
@@ -416,6 +441,7 @@ namespace Garden
 
         public void RenameRoi(string oldName, string newName)
         {
+            if (!Enter()) { return; }
             string roiDataPath = Path.Combine(_saveDirectory, "roi_metadata.json");
             if (!File.Exists(roiDataPath))
             {
@@ -444,8 +470,8 @@ namespace Garden
                 string oldImg = Path.Combine(_saveDirectory, $"{oldName}.png");
                 string newImg = Path.Combine(_saveDirectory, $"{newName}.png");
                 if (File.Exists(oldImg)) { File.Move(oldImg, newImg); }
-                string oldFrame = Path.Combine(_imageSaveDirectory, $"frame_{oldName}.png");
-                string newFrame = Path.Combine(_imageSaveDirectory, $"frame_{newName}.png");
+                string oldFrame = Path.Combine(_imageSaveDirectory, $"{oldName}.png");
+                string newFrame = Path.Combine(_imageSaveDirectory, $"{newName}.png");
                 if (File.Exists(oldFrame)) { File.Move(oldFrame, newFrame); }
                 Console.WriteLine($"Renamed ROI '{oldName}' -> '{newName}'");
             }
@@ -479,14 +505,16 @@ namespace Garden
 
         public void ToggleFixed(string roiName)
         {
+            if (!Enter()) { return; }
             if (!LoadRoi(roiName, out var saved, out var roi)) { return; }
             roi.fixedLocation = !roi.fixedLocation;
             SaveRois(saved);
             Console.WriteLine($"'{roiName}' fixedLocation = {roi.fixedLocation}");
         }
 
-        public void SetThreshold(string roiName, double? value)
+        public void SetThreshold(string roiName, double? value, string? script = null)
         {
+            if (!Enter(script)) { return; }
             if (!LoadRoi(roiName, out var saved, out var roi)) { return; }
             roi.threshold = value;
             SaveRois(saved);
@@ -497,6 +525,7 @@ namespace Garden
 
         public void RemoveReadArea(string roiName, string areaName)
         {
+            if (!Enter()) { return; }
             if (!LoadRoi(roiName, out var saved, out var roi)) { return; }
             if (roi.readAreas.RemoveAll(a => a.name == areaName) == 0)
             {
@@ -512,6 +541,7 @@ namespace Garden
         // the recorder uses, patch the one field, then stop.
         public void EditClickPoint(string roiName)
         {
+            if (!Enter()) { return; }
             if (_isRecording || _isPrompting) { Console.WriteLine("Finish the current recording/edit first."); return; }
             if (!LoadRoi(roiName, out var saved, out var roi)) { return; }
             int boxX = roi.x, boxY = roi.y;
@@ -536,6 +566,7 @@ namespace Garden
 
         public void AddReadArea(string roiName)
         {
+            if (!Enter()) { return; }
             if (_isRecording || _isPrompting) { Console.WriteLine("Finish the current recording/edit first."); return; }
             if (!LoadRoi(roiName, out var saved, out var roi)) { return; }
             int boxX = roi.x, boxY = roi.y;
@@ -571,6 +602,7 @@ namespace Garden
         // offsets against the new box origin so they keep their absolute position.
         public void EditBox(string roiName)
         {
+            if (!Enter()) { return; }
             if (_isRecording || _isPrompting) { Console.WriteLine("Finish the current recording/edit first."); return; }
             if (!LoadRoi(roiName, out var saved, out var roi)) { return; }
             int oldX = roi.x, oldY = roi.y;
@@ -627,6 +659,7 @@ namespace Garden
 
         public void ListRois()
         {
+            if (!Enter()) { return; }
             string roiDataPath = Path.Combine(_saveDirectory, "roi_metadata.json");
 
             if (!File.Exists(roiDataPath))

@@ -9,11 +9,13 @@
 --     open(name)   on the home screen, open the app of the script called
 --                  `name`; true only when its image was seen and tapped
 --
--- Record, on the home screen (see "Quick start" in the README):
+-- Record, on the home screen, into this script (`script use phone`; see
+-- "Quick start" in the README):
 --
 --     roi record home        something that is only on the home screen
 --     roi record watch       the icon of the app the script "watch" works in
---     action record tap      an action called "tap" (one click)
+--
+-- "tap" comes with the engine and needs no recording.
 --
 -- This starter only presses HOME. It does not unlock the phone and it leaves
 -- the app running behind the home screen: add what your phone needs (a swipe

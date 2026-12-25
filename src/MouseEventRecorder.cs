@@ -5,27 +5,38 @@ namespace Garden
     public class MouseEventRecorder : Recorder
     {
         private readonly List<MouseEventReporter.MouseEvent> _recordedEvents;
-        private readonly string _saveDirectory;
+        private readonly Scripts _scripts;
+        private string _saveDirectory = "";     // the working script's actions folder, as it was when the recording began
         private bool _isPathRecording = false;
         private bool _isMouseDown = false;
         private DateTime _lastMoveTime = DateTime.MinValue;
         private string? _pendingName = null;
 
-        public MouseEventRecorder(string saveDirectory) : base(WindowType.Garden)
+        public MouseEventRecorder(Scripts scripts) : base(WindowType.Garden)
         {
             _recordedEvents = new();
-            _saveDirectory = saveDirectory;
+            _scripts = scripts;
         }
 
         public void StartRecording(bool isPath, string name)
         {
-            if (!_isRecording)
+            string? script = _scripts.Working;
+            if (script == null)
+            {
+                Console.WriteLine("No script to record into. Make one first: script new <name>");
+            }
+            else if (ActionPlayer.IsBuiltIn(name))
+            {
+                Console.WriteLine($"'{name}' comes with the engine and needs no recording. Choose another name.");
+            }
+            else if (!_isRecording)
             {
                 _recordedEvents.Clear();
                 _isPathRecording = isPath;
                 _pendingName = name;
+                _saveDirectory = _scripts.ActionDir(script);
                 base.StartRecording();
-                Console.WriteLine($"Mouse recording started ({name})...");
+                Console.WriteLine($"Mouse recording started ({script}: {name})...");
             }
             else
             {

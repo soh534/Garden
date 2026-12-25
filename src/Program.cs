@@ -10,9 +10,9 @@ class Program
             Cli.OcrRead(args[1], args.Length > 2 ? args[2] : null);
             return;
         }
-        if (args.Length >= 3 && args[0] == "--find-all")
+        if (args.Length >= 4 && args[0] == "--find-all")
         {
-            Cli.FindAll(args[1], args[2]);
+            Cli.FindAll(args[1], args[2], args[3]);
             return;
         }
         Runner runner = new();

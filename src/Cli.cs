@@ -6,8 +6,8 @@ namespace Garden
     // phone, no capture, no console. They write their debug ring and recorder lines to a
     // temp folder, so a running engine's ring and flight recorder are never touched.
     //   Garden.exe --ocr-read <png|dir> [lang]     OCR each crop (OcrReader.Read)
-    //   Garden.exe --find-all <roi> <png|dir>      every match of an ROI on each frame,
-    //                                              with its read areas (FindAllRoi)
+    //   Garden.exe --find-all <script> <roi> <png|dir>   every match of one of a script's ROIs
+    //                                              on each frame, with its read areas (FindAllRoi)
     internal static class Cli
     {
         private static string TempDir()
@@ -43,7 +43,7 @@ namespace Garden
             }
         }
 
-        public static void FindAll(string roiName, string path)
+        public static void FindAll(string script, string roiName, string path)
         {
             Environment.CurrentDirectory = AppContext.BaseDirectory;
             string? data = Environment.GetEnvironmentVariable("GARDEN_DATA");
@@ -53,8 +53,14 @@ namespace Garden
                 return;
             }
             string tmp = TempDir();
-            Environment.SetEnvironmentVariable("GARDEN_STATE_DIR", tmp);   // recorder lines go to temp
-            using var detector = new RoiDetector(Path.Combine(data, "rois"), tmp, "jpn");
+            Environment.SetEnvironmentVariable("GARDEN_STATE_DIR", tmp);   // log lines go to temp
+            var scripts = new Scripts(data);
+            using var detector = new RoiDetector(scripts, new Logbook(scripts.LogDir), tmp, "jpn");
+            if (!detector.Has(script, roiName))
+            {
+                Console.WriteLine($"{script} has no image called '{roiName}'");
+                return;
+            }
             foreach (string f in Pngs(path))
             {
                 using Mat frame = Cv2.ImRead(f);
@@ -64,7 +70,7 @@ namespace Garden
                     continue;
                 }
                 detector.SetFrame(frame);
-                var matches = detector.FindAllRoi(roiName, 32);
+                var matches = detector.FindAllRoi(script, roiName, 32);
                 var parts = matches.Select(m => $"y={m.Y} x={m.X} s={m.Score:F4} click=({m.ClickX},{m.ClickY}) "
                     + string.Join(" ", m.Readings.Select(kv => $"{kv.Key}=[{kv.Value}]")));
                 Console.WriteLine($"{Path.GetFileName(f)}\t{matches.Count}\t{string.Join(" | ", parts)}");

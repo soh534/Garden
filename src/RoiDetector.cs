@@ -61,15 +61,29 @@ namespace Garden
 
         public const double TemplateThreshold = 0.005;
 
-        private readonly string _roiDirectory;
+        // One script's images: the folder <script>/rois, with its
+        // roi_metadata.json and the pictures it names. A script sees its own
+        // images and no others, so a name lives in exactly one place.
+        private sealed class RoiSet
+        {
+            public string Dir = "";
+            public Dictionary<string, RoiData> Data = new();
+            public Dictionary<string, Mat> Mats = new();
+            public bool Loaded;              // a load has succeeded at least once
+            public string? Problem;          // why there is nothing to look with: the first load failed
+            public FileSystemWatcher? Watcher;
+            public DateTime LastWatcherEvent = DateTime.MinValue;
+        }
+
+        private readonly Scripts _scripts;
+        private readonly Logbook _log;
         private readonly OcrReader _ocrReader;
         private readonly CancellationTokenSource _cts = new();
 
-        private Dictionary<string, RoiData> _savedRoiData = new();
-        private Dictionary<string, Mat> _roiMats = new();
-        private FileSystemWatcher _fileWatcher = null!;
+        private readonly Dictionary<string, RoiSet> _sets = new(StringComparer.Ordinal);
         private readonly object _roiMatsLock = new();
-        private DateTime _lastWatcherEvent = DateTime.MinValue;
+        private volatile string? _readingsOf;     // the script whose look produced the snapshot's OCR readings
+        private string? _scanned;                 // the script whose images the overlay scan last swept (scan thread)
 
         private Mat? _latestFrame;
         private readonly object _frameLock = new();
@@ -89,7 +103,7 @@ namespace Garden
             }
         }
 
-        public RoiDetector(string roiDirectory, string debugDir, string ocrLang)
+        public RoiDetector(Scripts scripts, Logbook log, string debugDir, string ocrLang)
         {
             string tessPrefix = Environment.GetEnvironmentVariable("TESSDATA_PREFIX")
                 ?? throw new InvalidOperationException("TESSDATA_PREFIX environment variable is not set. Run setup.ps1.");
@@ -100,11 +114,80 @@ namespace Garden
             }
 
             _ocrReader = new OcrReader(tessDataPath, debugDir, ocrLang);
-            _roiDirectory = roiDirectory;
-            LoadRoiData();
-            LoadRoiMats();
-            SetupFileWatcher();
+            _scripts = scripts;
+            _log = log;
+            // the pictures are in memory before the first task looks for one
+            lock (_roiMatsLock)
+            {
+                foreach (string script in _scripts.Names())
+                {
+                    SetOf(script);
+                }
+            }
             new Thread(ScanLoop) { IsBackground = true, Name = "RoiDetector.Scan" }.Start();
+        }
+
+        // A script's images, loaded the first time they are asked for and kept
+        // current by a watcher on its roi_metadata.json. Caller holds _roiMatsLock.
+        private RoiSet SetOf(string script)
+        {
+            if (_sets.TryGetValue(script, out RoiSet? set))
+            {
+                return set;
+            }
+            if (!_scripts.Exists(script))
+            {
+                throw new InvalidOperationException($"no script is called '{script}'");
+            }
+            set = new RoiSet { Dir = _scripts.RoiDir(script) };
+            _sets[script] = set;
+            Load(script, set);
+            Watch(script, set);
+            return set;
+        }
+
+        // The one place a name becomes a picture to look for. A name the script
+        // does not have is an error, never "not visible": a typo or a misplaced
+        // file is seen the first time it is reached. Caller holds _roiMatsLock.
+        private void Require(string script, string name, out RoiData data, out Mat mat)
+        {
+            RoiSet set = SetOf(script);
+            if (set.Problem != null)
+            {
+                throw new InvalidOperationException(set.Problem);
+            }
+            if (!set.Data.TryGetValue(name, out RoiData? foundData) || !set.Mats.TryGetValue(name, out Mat? foundMat))
+            {
+                throw new InvalidOperationException($"{script} has no image called '{name}' (looked in {script}/rois)");
+            }
+            data = foundData;
+            mat = foundMat;
+        }
+
+        public bool Has(string script, string name)
+        {
+            lock (_roiMatsLock)
+            {
+                if (!_scripts.Exists(script))
+                {
+                    return false;
+                }
+                RoiSet set = SetOf(script);
+                return set.Data.ContainsKey(name) && set.Mats.ContainsKey(name);
+            }
+        }
+
+        // The script is gone: its pictures and its watcher go with it.
+        public void Forget(string script)
+        {
+            lock (_roiMatsLock)
+            {
+                if (_sets.Remove(script, out RoiSet? set))
+                {
+                    set.Watcher?.Dispose();
+                    foreach (Mat mat in set.Mats.Values) { mat.Dispose(); }
+                }
+            }
         }
 
         // signaled once per REAL frame delivered by the render loop (which is
@@ -123,29 +206,42 @@ namespace Garden
             _frameArrived.Set();
         }
 
+        // The picture a look is made on. With no picture there is nothing to look
+        // at, and that is an error, never "not visible": a script acts on what it
+        // does not see, so "not seen" must mean a picture was looked at.
+        private Mat Picture()
+        {
+            lock (_frameLock)
+            {
+                if (_latestFrame == null)
+                {
+                    throw new InvalidOperationException("no picture from the phone yet");
+                }
+                return _latestFrame.Clone();
+            }
+        }
+
         // Every place a template matches on the current frame, top to bottom, each with
         // its read areas OCR'd relative to that match -- for lists of repeated rows,
         // where TryFindRoi (best match only) can see just one row and a fixed read area
         // reads whatever happens to scroll under it. Same threshold rule as TryFindRoi;
         // each pick suppresses its own neighbourhood so the next is a different place.
         // A fixed-location ROI has exactly one place and behaves like TryFindRoi.
-        public List<RoiMatch> FindAllRoi(string name, int maxCount)
+        public List<RoiMatch> FindAllRoi(string script, string name, int maxCount)
         {
             var matches = new List<RoiMatch>();
-            Mat? frame;
-            lock (_frameLock)
+            lock (_roiMatsLock)
             {
-                frame = _latestFrame?.Clone();
+                Require(script, name, out _, out _);     // an unknown name is the first error told
             }
-            if (frame == null) { return matches; }
+            Mat frame = Picture();
 
             try
             {
                 double best = double.NaN;
                 lock (_roiMatsLock)
                 {
-                    if (!_savedRoiData.TryGetValue(name, out RoiData? roiData)) { return matches; }
-                    if (!_roiMats.TryGetValue(name, out Mat? roiMat)) { return matches; }
+                    Require(script, name, out RoiData roiData, out Mat roiMat);
                     double threshold = roiData.threshold ?? TemplateThreshold;
 
                     if (roiData.fixedLocation)
@@ -174,7 +270,8 @@ namespace Garden
                     }
                 }
                 matches.Sort((a, b) => a.Y.CompareTo(b.Y));
-                LogFindAll(name, matches.Count, best);
+                string bestText = double.IsNaN(best) ? "n/a" : best.ToString("F4");
+                _log.Saw(script, $"FIND  {name}  n={matches.Count}  best={bestText}", name + "|find" + matches.Count);
                 return matches;
             }
             finally
@@ -202,21 +299,22 @@ namespace Garden
             return new RoiMatch(x, y, score, clickX, clickY, readings);
         }
 
-        public bool TryFindRoi(string name, out DetectedRoiInfo info)
+        // Is this image on the screen now? Every answer is a line in the script's
+        // log, so the tail always shows what it last saw.
+        public bool TryFindRoi(string script, string name, out DetectedRoiInfo info)
         {
             info = default;
-            Mat? frame;
-            lock (_frameLock)
+            lock (_roiMatsLock)
             {
-                frame = _latestFrame?.Clone();
+                Require(script, name, out _, out _);     // an unknown name is the first error told
             }
-            if (frame == null) { return false; }
+            Mat frame = Picture();
 
             try
             {
-                bool found = TryFindRoiInFrame(frame, name, out info);
+                bool found = TryFindRoiInFrame(frame, script, name, out info);
                 _snapshot = new DetectionSnapshot(name, found ? info : null, _snapshot.OcrReadings, _snapshot.ReadAreaRects, _snapshot.LatestScores);
-                LogDetection(name, found, info);
+                _log.Saw(script, $"{(found ? "HIT " : "miss")}  {name}  score={info.Score:F4}", name + "|" + found);
                 return found;
             }
             finally
@@ -225,174 +323,12 @@ namespace Garden
             }
         }
 
-        // --- Detection flight recorder ------------------------------------
-        // Every TryFindRoi result is appended to roi_detections.log so the
-        // tail always shows the bot's recent perception. Consecutive repeats
-        // of the same (roi, outcome) collapse into a "repeated xN" line so
-        // poll loops don't flush real history. Rotated into roi_detections.old
-        // -- total disk is bounded, logging never stops.
-        //
-        // Sized for ~5 weeks at the observed ~20KB/h. The old 64KB cap held only
-        // ~6h, which repeatedly rotated away the ONSET of a failure before anyone
-        // could read it: the start of one multi-hour detection outage was
-        // already gone by the time we looked, and a chronic OCR flake was
-        // invisible in the window entirely. 16MB of text against the video ring's
-        // 480MB is the right balance -- the text log IS the decision trail.
-        private readonly object _detLogLock = new();
-        private string? _detLogLastKey;
-        private int _detLogRepeat;
-        private bool _detLogRotateFailed;      // warn once per failure streak (guarded by _detLogLock)
-        private const long DetLogMaxBytes = 8 * 1024 * 1024;
-
-        private string DetLogDir
-        {
-            get
-            {
-                string? dir = Environment.GetEnvironmentVariable("GARDEN_STATE_DIR");
-                if (!string.IsNullOrEmpty(dir)) { return dir; }
-                return Path.GetDirectoryName(_roiDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))!;
-            }
-        }
-
-        private void LogDetection(string name, bool found, DetectedRoiInfo info)
-        {
-            lock (_detLogLock)
-            {
-                string key = name + "|" + found;
-                if (key == _detLogLastKey)
-                {
-                    _detLogRepeat++;
-                    return;
-                }
-                if (_detLogRepeat > 1)
-                {
-                    AppendDetLog($"                     ... repeated x{_detLogRepeat}");
-                }
-                _detLogLastKey = key;
-                _detLogRepeat = 1;
-                string score = info.RoiName == null ? "n/a" : info.Score.ToString("F4");
-                AppendDetLog($"{DateTime.Now:MM-dd HH:mm:ss}  {(found ? "HIT " : "miss")}  {name}  score={score}");
-            }
-        }
-
-        // one recorder line per FindAllRoi call: how many places matched, best score
-        private void LogFindAll(string name, int count, double best)
-        {
-            lock (_detLogLock)
-            {
-                string key = name + "|find" + count;
-                if (key == _detLogLastKey)
-                {
-                    _detLogRepeat++;
-                    return;
-                }
-                if (_detLogRepeat > 1)
-                {
-                    AppendDetLog($"                     ... repeated x{_detLogRepeat}");
-                }
-                _detLogLastKey = key;
-                _detLogRepeat = 1;
-                string score = double.IsNaN(best) ? "n/a" : best.ToString("F4");
-                AppendDetLog($"{DateTime.Now:MM-dd HH:mm:ss}  FIND  {name}  n={count}  best={score}");
-            }
-        }
-
-        // Mirror a console message (script log(), bot errors, reloads) into the
-        // flight recorder so decisions and detections interleave in one
-        // remotely-readable stream. Flushes any pending repeat-collapse first.
-        public void LogEvent(string msg)
-        {
-            lock (_detLogLock)
-            {
-                if (_detLogRepeat > 1)
-                {
-                    AppendDetLog($"                     ... repeated x{_detLogRepeat}");
-                }
-                _detLogLastKey = null;
-                _detLogRepeat = 0;
-                AppendDetLog($"{DateTime.Now:MM-dd HH:mm:ss}  [bot] {msg}");
-            }
-        }
-
-        private void AppendDetLog(string line)
-        {
-            try
-            {
-                string path = Path.Combine(DetLogDir, "roi_detections.log");
-                var fi = new FileInfo(path);
-                if (fi.Exists && fi.Length > DetLogMaxBytes)
-                {
-                    // Rotation gets its OWN try: a failed move must never stop the
-                    // append. Sharing one try turned a TRANSIENT lock into PERMANENT
-                    // silent death -- the file stays over the cap, so every later
-                    // append retries the same doomed move and never recovers.
-                    // Observed 08-17 21:07: a leftover `tail -f` had followed the log
-                    // through an earlier rotation and pinned .old, so File.Move could
-                    // not overwrite it. The recorder went dark for 28 minutes while
-                    // the bot went on working, none of it logged.
-                    // Plenty of things hold these files briefly -- OneDrive sync, AV,
-                    // an editor, a human tailing the log -- so this path must degrade
-                    // to "the log grows past its cap", never to "logging stops".
-                    try
-                    {
-                        File.Move(path, Path.Combine(DetLogDir, "roi_detections.old"), true);
-                        _detLogRotateFailed = false;
-                    }
-                    catch (Exception ex)
-                    {
-                        if (!_detLogRotateFailed)
-                        {
-                            _detLogRotateFailed = true;
-                            Logger.Warn($"flight recorder rotation blocked ({ex.Message}) -- still appending; the log will exceed its {DetLogMaxBytes / (1024 * 1024)}MB cap until the lock clears");
-                        }
-                    }
-                }
-                File.AppendAllText(path, line + Environment.NewLine);
-            }
-            catch
-            {
-                // the recorder must never break detection
-            }
-        }
-
-        public string? FindBestRoi(IEnumerable<string> names)
-        {
-            Mat? frame;
-            lock (_frameLock)
-            {
-                frame = _latestFrame?.Clone();
-            }
-            if (frame == null) { return null; }
-
-            try
-            {
-                string? bestName = null;
-                double bestScore = double.MaxValue;
-
-                foreach (string name in names)
-                {
-                    if (TryFindRoiInFrame(frame, name, out DetectedRoiInfo info) && info.Score < bestScore)
-                    {
-                        bestScore = info.Score;
-                        bestName = name;
-                    }
-                }
-
-                return bestName;
-            }
-            finally
-            {
-                frame.Dispose();
-            }
-        }
-
-        private bool TryFindRoiInFrame(Mat frame, string name, out DetectedRoiInfo info)
+        private bool TryFindRoiInFrame(Mat frame, string script, string name, out DetectedRoiInfo info)
         {
             info = default;
             lock (_roiMatsLock)
             {
-                if (!_savedRoiData.TryGetValue(name, out RoiData? roiData)) { return false; }
-                if (!_roiMats.TryGetValue(name, out Mat? roiMat)) { return false; }
+                Require(script, name, out RoiData roiData, out Mat roiMat);
 
                 DetectRoi(frame, roiMat, roiData, out double score,
                     out int minLocX, out int minLocY, out int centerX, out int centerY);
@@ -411,22 +347,16 @@ namespace Garden
             }
         }
 
-        public void ProcessReadAreas(string roiName, DetectedRoiInfo roiInfo)
+        public void ProcessReadAreas(string script, string roiName, DetectedRoiInfo roiInfo)
         {
-            Mat? frame;
-            lock (_frameLock)
-            {
-                frame = _latestFrame?.Clone();
-            }
-            if (frame == null) { return; }
+            Mat frame = Picture();
 
             try
             {
                 lock (_roiMatsLock)
                 {
-                    if (!_savedRoiData.TryGetValue(roiName, out var roiData)) { return; }
+                    Require(script, roiName, out RoiData roiData, out Mat roiMat);
                     if (roiData.readAreas.Count == 0) { return; }
-                    if (!_roiMats.TryGetValue(roiName, out var roiMat)) { return; }
 
                     int minLocX = roiInfo.Center.X - roiMat.Width / 2;
                     int minLocY = roiInfo.Center.Y - roiMat.Height / 2;
@@ -455,6 +385,7 @@ namespace Garden
                         ocrReadings[key] = _ocrReader.Read(readMat, key, readArea.lang);
                     }
 
+                    _readingsOf = script;
                     _snapshot = new DetectionSnapshot(_snapshot.WaitingForRoi, _snapshot.WaitingRoiResult, ocrReadings, readAreaRects, _snapshot.LatestScores);
                 }
             }
@@ -464,19 +395,29 @@ namespace Garden
             }
         }
 
-        public Mat? GetRoiMat(string name)
+        // What a script's last look read in one of its read areas ("image/area").
+        // Another script's readings are not this script's, whatever they are called.
+        public bool TryGetReading(string script, string key, out string text)
         {
-            lock (_roiMatsLock)
+            text = "";
+            if (_readingsOf != script)
             {
-                return _roiMats.TryGetValue(name, out var mat) ? mat : null;
+                return false;
             }
+            if (_snapshot.OcrReadings.TryGetValue(key, out string? read) && read != null)
+            {
+                text = read;
+                return true;
+            }
+            return false;
         }
 
-        public IEnumerable<string> GetAllRoiNames()
+        // for the overlay: the picture if there is one
+        public Mat? GetRoiMat(string script, string name)
         {
             lock (_roiMatsLock)
             {
-                return _savedRoiData.Keys.ToList();
+                return _sets.TryGetValue(script, out RoiSet? set) && set.Mats.TryGetValue(name, out Mat? mat) ? mat : null;
             }
         }
 
@@ -497,10 +438,10 @@ namespace Garden
             }
         }
 
-        private void SetupFileWatcher()
+        private void Watch(string script, RoiSet set)
         {
-            Directory.CreateDirectory(_roiDirectory);
-            _fileWatcher = new FileSystemWatcher(_roiDirectory, "roi_metadata.json")
+            Directory.CreateDirectory(set.Dir);
+            set.Watcher = new FileSystemWatcher(set.Dir, "roi_metadata.json")
             {
                 NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName
             };
@@ -508,91 +449,114 @@ namespace Garden
             // it over the target, which raises neither Changed nor Created -- a
             // template edited that way stayed unloaded while the engine kept
             // scoring the old one.
-            _fileWatcher.Changed += OnRoiDataFileChanged;
-            _fileWatcher.Created += OnRoiDataFileChanged;
-            _fileWatcher.Renamed += OnRoiDataFileChanged;
-            _fileWatcher.EnableRaisingEvents = true;
-            Logger.Info("File watcher setup for roi_metadata.json");
+            FileSystemEventHandler changed = (_, _) => OnRoiDataFileChanged(script, set);
+            set.Watcher.Changed += changed;
+            set.Watcher.Created += changed;
+            set.Watcher.Renamed += (_, _) => OnRoiDataFileChanged(script, set);
+            set.Watcher.EnableRaisingEvents = true;
         }
 
-        private void OnRoiDataFileChanged(object sender, FileSystemEventArgs e)
+        private void OnRoiDataFileChanged(string script, RoiSet set)
         {
-            if ((DateTime.UtcNow - _lastWatcherEvent).TotalMilliseconds < 500) { return; }
-            _lastWatcherEvent = DateTime.UtcNow;
-            Console.WriteLine("[RoiDetector] roi_metadata.json changed, reloading...");
-            Thread.Sleep(100);
-            Reload();
-            Console.WriteLine("[RoiDetector] Reload complete.");
-            LogEvent("(engine) roi_metadata.json reloaded");
-        }
-
-        private void LoadRoiData()
-        {
-            string roiDataPath = Path.Combine(_roiDirectory, "roi_metadata.json");
-            if (!File.Exists(roiDataPath))
-            {
-                Logger.Error($"ROI metadata file not found: {roiDataPath}");
-                return;
-            }
-
             try
             {
-                string jsonString = File.ReadAllText(roiDataPath);
-                _savedRoiData = JsonSerializer.Deserialize<Dictionary<string, RoiData>>(jsonString) ?? new();
-                Logger.Info($"Loaded {_savedRoiData.Count} ROIs");
-            }
-            catch (Exception ex)
-            {
-                Logger.Error($"Error loading ROI metadata: {ex.Message}");
-                throw;
-            }
-        }
-
-        private void LoadRoiMats()
-        {
-            if (_savedRoiData == null) { return; }
-
-            List<string> missingRois = new();
-
-            foreach (string roiName in _savedRoiData.Keys)
-            {
-                string roiPath = Path.Combine(_roiDirectory, $"{roiName}.png");
-                if (File.Exists(roiPath))
+                lock (set)
                 {
-                    Mat roiMat = Cv2.ImRead(roiPath, ImreadModes.Color);
-                    _roiMats[roiName] = roiMat;
-                    Logger.Info($"Loaded ROI: {roiName}");
+                    if ((DateTime.UtcNow - set.LastWatcherEvent).TotalMilliseconds < 500) { return; }
+                    set.LastWatcherEvent = DateTime.UtcNow;
+                }
+                Console.WriteLine($"[RoiDetector] {script}/rois/roi_metadata.json changed, reloading...");
+                Thread.Sleep(100);
+                string? problem = Reload(script);
+                if (problem == null)
+                {
+                    Console.WriteLine("[RoiDetector] Reload complete.");
+                    _log.Noticed($"{script}: images reloaded");
                 }
                 else
                 {
-                    Logger.Warn($"ROI image not found: {roiPath}");
-                    missingRois.Add(roiName);
+                    Console.WriteLine($"[RoiDetector] NOT reloaded: {problem}");
+                    _log.Noticed($"{script}: images NOT reloaded, the ones before stay: {problem}");
                 }
             }
-
-            foreach (string name in missingRois)
+            catch (Exception ex)
             {
-                _savedRoiData.Remove(name);
-                Logger.Info($"Removed missing ROI from metadata: {name}");
+                // a watcher thread must never take the engine down
+                Logger.Error($"{script}: image reload failed: {ex.Message}");
             }
         }
 
-        public void Reload()
+        // Read a script's roi_metadata.json and the pictures it names. All of it
+        // or none: a file that cannot be read changes nothing, so the pictures
+        // from before stay in use. Null when loaded, otherwise why not.
+        // Caller holds _roiMatsLock.
+        private string? Load(string script, RoiSet set)
+        {
+            string path = Path.Combine(set.Dir, "roi_metadata.json");
+            var data = new Dictionary<string, RoiData>();
+            var mats = new Dictionary<string, Mat>();
+            try
+            {
+                if (File.Exists(path))
+                {
+                    data = JsonSerializer.Deserialize<Dictionary<string, RoiData>>(File.ReadAllText(path)) ?? new();
+                }
+                foreach (string name in data.Keys.ToList())
+                {
+                    string png = Path.Combine(set.Dir, $"{name}.png");
+                    Mat mat = File.Exists(png) ? Cv2.ImRead(png, ImreadModes.Color) : new Mat();
+                    if (mat.Empty())
+                    {
+                        // no picture: there is nothing to look with, so the name is
+                        // not one this script has (asking for it is an error)
+                        mat.Dispose();
+                        data.Remove(name);
+                        Logger.Warn($"{script}: image '{name}' has no readable picture ({png}) -- left out");
+                        continue;
+                    }
+                    mats[name] = mat;
+                }
+            }
+            catch (Exception ex)
+            {
+                foreach (Mat mat in mats.Values) { mat.Dispose(); }
+                string problem = $"{script}/rois/roi_metadata.json cannot be read: {ex.Message}";
+                Logger.Error(problem);
+                if (!set.Loaded)
+                {
+                    set.Problem = problem;
+                }
+                return problem;
+            }
+
+            foreach (Mat mat in set.Mats.Values) { mat.Dispose(); }
+            set.Mats = mats;
+            set.Data = data;
+            set.Loaded = true;
+            set.Problem = null;
+            Logger.Info($"{script}: loaded {data.Count} images");
+            return null;
+        }
+
+        private string? Reload(string script)
         {
             lock (_roiMatsLock)
             {
-                foreach (var mat in _roiMats.Values) { mat.Dispose(); }
-                _roiMats.Clear();
-                LoadRoiData();
-                LoadRoiMats();
+                if (!_sets.TryGetValue(script, out RoiSet? set))
+                {
+                    return null;
+                }
+                string? problem = Load(script, set);
 
-                // Drop overlay entries for ROIs no longer in metadata (e.g. after `roi remove`)
-                var pruned = _snapshot.LatestScores
-                    .Where(kv => _savedRoiData.ContainsKey(kv.Key))
-                    .ToDictionary(kv => kv.Key, kv => kv.Value);
-                _snapshot = new DetectionSnapshot(_snapshot.WaitingForRoi, _snapshot.WaitingRoiResult, _snapshot.OcrReadings, _snapshot.ReadAreaRects, pruned);
-
-                Logger.Info("RoiDetector reloaded");
+                // Drop overlay entries for images no longer there (e.g. after `roi remove`)
+                if (script == _scanned)
+                {
+                    var pruned = _snapshot.LatestScores
+                        .Where(kv => set.Data.ContainsKey(kv.Key))
+                        .ToDictionary(kv => kv.Key, kv => kv.Value);
+                    _snapshot = new DetectionSnapshot(_snapshot.WaitingForRoi, _snapshot.WaitingRoiResult, _snapshot.OcrReadings, _snapshot.ReadAreaRects, pruned);
+                }
+                return problem;
             }
         }
 
@@ -627,6 +591,8 @@ namespace Garden
             centerY = minLoc.Y + roiMat.Height / 2;
         }
 
+        // The overlay scan (`scan on`): every image of the working script, scored
+        // against each new frame.
         private void ScanLoop()
         {
             Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
@@ -638,13 +604,22 @@ namespace Garden
                 // we were mid-sweep stays latched, so the newest frame is never
                 // missed -- and a static screen costs zero sweeps
                 if (!_frameArrived.WaitOne(500)) { continue; }
-                Mat? frame;
-                lock (_frameLock) { frame = _latestFrame?.Clone(); }
-                if (frame == null) { continue; }
+                string? script = _scripts.Working;
+                if (script == null) { continue; }
+                Mat frame = Picture();      // there is one: a picture arriving is what woke this loop
                 try
                 {
                     List<string> names;
-                    lock (_roiMatsLock) { names = _savedRoiData.Keys.ToList(); }
+                    lock (_roiMatsLock)
+                    {
+                        if (script != _scanned)
+                        {
+                            // another script's scores are not this one's
+                            _scanned = script;
+                            _snapshot = new DetectionSnapshot(_snapshot.WaitingForRoi, _snapshot.WaitingRoiResult, _snapshot.OcrReadings, _snapshot.ReadAreaRects, new Dictionary<string, RoiScanResult>());
+                        }
+                        names = SetOf(script).Data.Keys.ToList();
+                    }
 
                     foreach (var name in names)
                     {
@@ -653,8 +628,9 @@ namespace Garden
                         RoiData? roiData = null;
                         lock (_roiMatsLock)
                         {
-                            if (!_roiMats.TryGetValue(name, out var mat)) { continue; }
-                            if (!_savedRoiData.TryGetValue(name, out roiData)) { continue; }
+                            if (!_sets.TryGetValue(script, out RoiSet? set)) { break; }
+                            if (!set.Mats.TryGetValue(name, out var mat)) { continue; }
+                            if (!set.Data.TryGetValue(name, out roiData)) { continue; }
                             matClone = mat.Clone();
                         }
                         try
@@ -685,6 +661,10 @@ namespace Garden
                         finally { matClone?.Dispose(); }
                     }
                 }
+                catch (Exception ex)
+                {
+                    Logger.Warn($"overlay scan: {ex.Message}");
+                }
                 finally { frame.Dispose(); }
                 Thread.Sleep(200);
             }
@@ -694,13 +674,16 @@ namespace Garden
         {
             _cts.Cancel();
             _frameArrived.Set();     // release a scan loop blocked on the wait
-            _fileWatcher.Dispose();
             _ocrReader.Dispose();
             lock (_frameLock) { _latestFrame?.Dispose(); }
             lock (_roiMatsLock)
             {
-                foreach (var mat in _roiMats.Values) { mat.Dispose(); }
-                _roiMats.Clear();
+                foreach (RoiSet set in _sets.Values)
+                {
+                    set.Watcher?.Dispose();
+                    foreach (var mat in set.Mats.Values) { mat.Dispose(); }
+                }
+                _sets.Clear();
             }
         }
     }

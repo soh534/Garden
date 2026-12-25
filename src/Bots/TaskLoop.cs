@@ -32,6 +32,7 @@ namespace Garden.Bots
         private readonly Scheduler _scheduler;
         private readonly Func<double> _clock;
         private readonly Action<string> _say;
+        private readonly Action<string?> _hold;     // tells the logs whose code has the phone (null: nobody's)
         private readonly SortedDictionary<string, Loaded> _scripts = new(StringComparer.Ordinal);
         private string? _collecting;        // the script whose tasks() is running; null when none is
         private LuaFunction? _home;         // the phone script's home()
@@ -40,11 +41,12 @@ namespace Garden.Bots
         private bool _away = true;          // the home screen has not been seen since the phone was last
                                             // in use -- or, at first, since the engine started
 
-        public TaskLoop(Scheduler scheduler, Func<double> clock, Action<string> say)
+        public TaskLoop(Scheduler scheduler, Func<double> clock, Action<string> say, Action<string?> hold)
         {
             _scheduler = scheduler;
             _clock = clock;
             _say = say;
+            _hold = hold;
         }
 
         // True while a script's tasks() is running. The engine's phone words
@@ -230,7 +232,7 @@ namespace Garden.Bots
             _scheduler.Started(task);
             TaskOutcome outcome;
             string? error;
-            switch (Call(_open, judge, out error, task.Script))
+            switch (Call(PhoneScript, _open, judge, out error, task.Script))
             {
                 case Answer.Cancelled:
                     return Pass.Cancelled;
@@ -242,6 +244,7 @@ namespace Garden.Bots
                     error = $"{PhoneScript}'s open(\"{task.Script}\") did not open it" + (error == null ? "" : $" ({error})");
                     break;
                 default:
+                    _hold(task.Script);
                     try
                     {
                         object[]? result = ((LuaFunction)task.Run).Call();
@@ -261,6 +264,10 @@ namespace Garden.Bots
                             error = Reason(ex);
                         }
                     }
+                    finally
+                    {
+                        _hold(null);
+                    }
                     break;
             }
 
@@ -279,7 +286,7 @@ namespace Garden.Bots
         // seen; otherwise how the pass ends.
         private Pass? Home(Func<Exception, TaskOutcome?> judge)
         {
-            switch (Call(_home!, judge, out string? error))
+            switch (Call(PhoneScript, _home!, judge, out string? error))
             {
                 case Answer.Yes:
                     _scheduler.Succeeded(PhoneScript);
@@ -300,9 +307,10 @@ namespace Garden.Bots
 
         // Call one of the phone script's two functions. Yes only when it says
         // true: saying nothing is not having seen.
-        private static Answer Call(LuaFunction function, Func<Exception, TaskOutcome?> judge, out string? error, params object[] arguments)
+        private Answer Call(string script, LuaFunction function, Func<Exception, TaskOutcome?> judge, out string? error, params object[] arguments)
         {
             error = null;
+            _hold(script);
             try
             {
                 object[]? result = function.Call(arguments);
@@ -321,6 +329,10 @@ namespace Garden.Bots
                 }
                 error = Reason(ex);
                 return Answer.No;
+            }
+            finally
+            {
+                _hold(null);
             }
         }
 

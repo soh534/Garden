@@ -19,23 +19,25 @@ namespace Garden.Bots
             public string? IoProblem;    // said once while the file cannot be read
         }
 
-        private readonly string _dataRoot;
+        private readonly Scripts _folders;      // which scripts there are and where their files live
+        private readonly Logbook _log;
         private readonly SortedDictionary<string, Script> _scripts = new(StringComparer.Ordinal);
-        private string? _working;        // the script `lua` runs in
         private readonly RoiDetector _roiDetector;
         private readonly ActionPlayer _actionPlayer;
         private readonly TaskLoop _taskLoop;
         private readonly string? _stdlib;   // the text of stdlib.lua, as it was when the engine started
 
-        public LuaBot(string dataRoot, RoiDetector roiDetector, ActionPlayer actionPlayer)
+        public LuaBot(Scripts folders, Logbook log, RoiDetector roiDetector, ActionPlayer actionPlayer)
         {
-            _dataRoot = dataRoot;
+            _folders = folders;
+            _log = log;
             _roiDetector = roiDetector;
             _actionPlayer = actionPlayer;
             _taskLoop = new TaskLoop(
-                new Scheduler(Path.Combine(StateDir, "tasks.json"), Say),
+                new Scheduler(_folders.TasksFile, Say),
                 () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0,
-                Say);
+                Say,
+                _log.Hold);
 
             // read once: every state this engine makes gets the stdlib it was built
             // with, whatever happens to the file afterwards
@@ -50,7 +52,7 @@ namespace Garden.Bots
             }
 
             // a new or removed folder changes which scripts there are
-            _rootWatcher = new FileSystemWatcher(dataRoot)
+            _rootWatcher = new FileSystemWatcher(_folders.DataRoot)
             {
                 NotifyFilter = NotifyFilters.DirectoryName,
                 EnableRaisingEvents = true
@@ -78,14 +80,15 @@ namespace Garden.Bots
             // game, so `bot pause` must not land inside one -- it waits for the poll to end
             lua["_pollEnter"]    = Phone("waitUntil", () => _pollDepth++);
             lua["_pollExit"]     = (Action)(() => { if (_pollDepth > 0) { _pollDepth--; } });
-            lua["getOcrInt"]     = PhoneRead<string, int>("getOcrInt", key => GetOcrInt(key));
-            lua["getOcrStr"]     = PhoneRead<string, string>("getOcrStr", key => GetOcrStr(key));
-            lua["queueAction"]   = Phone<string>("queueAction", actionName => QueueAction(actionName, null));
-            lua["queueActionAt"] = Phone<string, string>("queueActionAt", (actionName, roiName) => QueueAction(actionName, roiName));
-            lua["getRoiScore"]   = PhoneRead<string, double>("getRoiScore", roiName => GetRoiScore(roiName));
-            lua["roiVisible"]    = PhoneRead<string, bool>("roiVisible", name => RoiVisible(name));
-            lua["roiFindAll"]    = PhoneRead<string, LuaTable>("roiFindAll", name => RoiFindAll(lua, name));
-            lua["queueActionAtPoint"] = Phone<string, int, int>("queueActionAtPoint", (actionName, x, y) => QueueActionAtPoint(actionName, x, y));
+            // every word that names an image or an action means the script's own
+            lua["getOcrInt"]     = PhoneRead<string, int>("getOcrInt", key => GetOcrInt(script, key));
+            lua["getOcrStr"]     = PhoneRead<string, string>("getOcrStr", key => GetOcrStr(script, key));
+            lua["queueAction"]   = Phone<string>("queueAction", actionName => QueueAction(script, actionName, null));
+            lua["queueActionAt"] = Phone<string, string>("queueActionAt", (actionName, roiName) => QueueAction(script, actionName, roiName));
+            lua["getRoiScore"]   = PhoneRead<string, double>("getRoiScore", roiName => GetRoiScore(script, roiName));
+            lua["roiVisible"]    = PhoneRead<string, bool>("roiVisible", name => RoiVisible(script, name));
+            lua["roiFindAll"]    = PhoneRead<string, LuaTable>("roiFindAll", name => RoiFindAll(lua, script, name));
+            lua["queueActionAtPoint"] = Phone<string, int, int>("queueActionAtPoint", (actionName, x, y) => QueueActionAtPoint(script, actionName, x, y));
             lua["saveVideoEvidence"] = PhoneRead<string, string>("saveVideoEvidence", tag => PreserveVideo?.Invoke(tag) ?? "");
             if (script == TaskLoop.PhoneScript)
             {
@@ -97,7 +100,7 @@ namespace Garden.Bots
             lua["log"]           = (Action<string>)(msg =>
             {
                 Console.WriteLine($"{DateTime.Now:MM-dd HH:mm:ss}  [bot] {msg}");
-                _roiDetector.LogEvent(msg);
+                _log.Said(script, msg);
             });
             _taskLoop.Bind(lua, script);    // task, lastDone
 
@@ -125,17 +128,17 @@ namespace Garden.Bots
         private Action<A, B, C> Phone<A, B, C>(string word, Action<A, B, C> f) => (a, b, c) => { NotInTasks(word); f(a, b, c); };
         private Func<A, R> PhoneRead<A, R>(string word, Func<A, R> f) => a => { NotInTasks(word); return f(a); };
 
-        // an engine line: on the console and in the flight recorder, like a script's log()
+        // an engine line: on the console and in the engine's own log
         private void Say(string msg)
         {
             Console.WriteLine($"{DateTime.Now:MM-dd HH:mm:ss}  [bot] (engine) {msg}");
-            _roiDetector.LogEvent($"(engine) {msg}");
+            _log.Engine(msg);
         }
 
         private volatile bool _enabled = false;
         private long _rescanAt;           // when the data folder is looked at again (UTC ticks); 0 = nothing changed
         private volatile string? _pendingEval = null;
-        private volatile string? _pendingUse = null;      // `script` / `script use <name>` asked for ("" = just list)
+        private volatile bool _showScripts = false;
         private volatile bool _showTasks = false;
         private volatile bool _evaluating = false;
         private volatile bool _abortEval = false;
@@ -200,7 +203,7 @@ namespace Garden.Bots
             _held = true;
             var since = DateTime.Now;
             Console.WriteLine("[Garden] bot paused (in a wait) -- `bot resume` continues from here");
-            _roiDetector.LogEvent("(engine) PAUSED in a wait");
+            _log.Noticed("PAUSED in a wait");
             try
             {
                 while (_pauseRequested) { CheckAbort(); Thread.Sleep(50); }
@@ -208,7 +211,7 @@ namespace Garden.Bots
             finally
             {
                 _held = false;
-                _roiDetector.LogEvent($"(engine) RESUMED after {(DateTime.Now - since).TotalSeconds:F0}s");
+                _log.Noticed($"RESUMED after {(DateTime.Now - since).TotalSeconds:F0}s");
             }
         }
 
@@ -221,7 +224,7 @@ namespace Garden.Bots
         public void Eval(string code) => _pendingEval = code;
         public void ShowTasks() => _showTasks = true;
         public void AbortEval() => _abortEval = true;
-        public void UseScript(string? name) => _pendingUse = name ?? "";
+        public void ShowScripts() => _showScripts = true;
 
         public void Dispose()
         {
@@ -238,30 +241,10 @@ namespace Garden.Bots
             Interlocked.Exchange(ref _rescanAt, DateTime.UtcNow.AddMilliseconds(300).Ticks);
         }
 
-        // The script `lua` runs in: the one chosen with `script use`, or while
-        // none is chosen (or it is gone) the first by name.
-        private string? Working()
+        // `script` lists the scripts and marks the working one
+        private void ListScripts()
         {
-            if (_working != null && _scripts.TryGetValue(_working, out Script? chosen) && chosen.Lua != null)
-            {
-                return _working;
-            }
-            foreach (KeyValuePair<string, Script> script in _scripts)
-            {
-                if (script.Value.Lua != null) { return script.Key; }
-            }
-            return null;
-        }
-
-        // `script` lists the scripts; `script use <name>` chooses the working one
-        private void ShowScripts(string use)
-        {
-            if (use != "")
-            {
-                if (_scripts.TryGetValue(use, out Script? script) && script.Lua != null) { _working = use; }
-                else { Console.WriteLine($"[script] no loaded script is called '{use}'"); }
-            }
-            string? working = Working();
+            string? working = _folders.Working;
             foreach (KeyValuePair<string, Script> script in _scripts)
             {
                 string state = script.Value.Lua == null ? "not loaded (see the log for why)" : "loaded";
@@ -269,23 +252,25 @@ namespace Garden.Bots
             }
             if (_scripts.Count == 0)
             {
-                Console.WriteLine($"[script] none: a script is a folder in {_dataRoot} holding a Lua file of its own name");
+                Console.WriteLine($"[script] none: a script is a folder in {_folders.DataRoot} holding a Lua file of its own name");
             }
         }
 
+        // `lua <code>` runs in the working script's state
         private void RunEval(string code)
         {
-            string? working = Working();
-            if (working == null)
+            string? working = _folders.Working;
+            if (working == null || !_scripts.TryGetValue(working, out Script? script) || script.Lua == null)
             {
-                Console.WriteLine("[lua] no script is loaded");
+                Console.WriteLine(working == null ? "[lua] there is no script" : $"[lua] {working} is not loaded (see the log for why)");
                 return;
             }
             _evaluating = true;
             _abortEval = false;
+            _log.Hold(working);
             try
             {
-                var results = _scripts[working].Lua!.DoString(code);
+                var results = script.Lua.DoString(code);
                 if (results != null && results.Length > 0)
                 {
                     foreach (var r in results) { Console.WriteLine($"[lua {working}] => {r ?? "nil"}"); }
@@ -298,33 +283,13 @@ namespace Garden.Bots
             catch (Exception ex)
             {
                 if (HasInChain<EvalAbortedException>(ex)) { Console.WriteLine("[lua] aborted"); }
-                else { Console.WriteLine($"[lua] error: {ex.Message}"); }
+                else { Console.WriteLine($"[lua] error: {TaskLoop.Reason(ex)}"); }
             }
-            finally { _evaluating = false; _abortEval = false; }
-        }
-
-        // Where what the engine remembers is kept: GARDEN_STATE_DIR (for example
-        // a synced folder, readable from another device), or the data folder
-        // itself. Data (scripts, ROIs, actions) is durable and versioned; state is
-        // mutable runtime memory.
-        private string StateDir
-        {
-            get
-            {
-                string? dir = Environment.GetEnvironmentVariable("GARDEN_STATE_DIR");
-                if (string.IsNullOrEmpty(dir)) { return _dataRoot; }
-                Directory.CreateDirectory(dir);
-                return dir;
-            }
+            finally { _evaluating = false; _abortEval = false; _log.Hold(null); }
         }
 
         // A script's saved facts are its own: <state folder>/<script>/state.json
-        private string StatePath(string script)
-        {
-            string dir = Path.Combine(StateDir, script);
-            Directory.CreateDirectory(dir);
-            return Path.Combine(dir, "state.json");
-        }
+        private string StatePath(string script) => _folders.StateFile(script);
 
         // Persist a Lua table as JSON, atomically (temp file + rename) so a kill
         // mid-write can never leave a corrupt state file.
@@ -413,17 +378,8 @@ namespace Garden.Bots
         // after anything in the data folder changed.
         private void Rescan()
         {
-            var folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var found = new SortedSet<string>(StringComparer.Ordinal);
-            foreach (string dir in Directory.GetDirectories(_dataRoot))
-            {
-                folders.Add(dir);
-                string name = Path.GetFileName(dir);
-                if (File.Exists(Path.Combine(dir, name + ".lua")))
-                {
-                    found.Add(name);
-                }
-            }
+            var folders = new HashSet<string>(Directory.GetDirectories(_folders.DataRoot), StringComparer.OrdinalIgnoreCase);
+            var found = new SortedSet<string>(_folders.Names(), StringComparer.Ordinal);
 
             // a Lua file saved into any folder is a change: watch them all
             foreach (string dir in folders)
@@ -461,6 +417,7 @@ namespace Garden.Bots
                     Say($"{name}: its file is gone -- the script is removed");
                 }
                 _scripts.Remove(name);
+                _roiDetector.Forget(name);
             }
         }
 
@@ -476,7 +433,7 @@ namespace Garden.Bots
                 script = new Script();
                 _scripts[name] = script;
             }
-            string path = Path.Combine(_dataRoot, name, name + ".lua");
+            string path = _folders.LuaFile(name);
             string text;
             try
             {
@@ -533,12 +490,12 @@ namespace Garden.Bots
         }
 
         // { {x=, y=, score=, clickX=, clickY=, read={area=text}}, ... } top to bottom
-        private LuaTable RoiFindAll(Lua lua, string name)
+        private LuaTable RoiFindAll(Lua lua, string script, string name)
         {
             CheckAbort();
             LuaTable list = NewTable(lua);
             long i = 1;
-            foreach (var m in _roiDetector.FindAllRoi(name, 32))
+            foreach (var m in _roiDetector.FindAllRoi(script, name, 32))
             {
                 LuaTable row = NewTable(lua);
                 row["x"] = (long)m.X;
@@ -555,38 +512,40 @@ namespace Garden.Bots
         }
 
         // replay an action offset to an arbitrary point (a match from roiFindAll)
-        private void QueueActionAtPoint(string actionName, int x, int y)
+        private void QueueActionAtPoint(string script, string actionName, int x, int y)
         {
             if (!_enabled && !_evaluating) { return; }
-            _actionPlayer.QueueReplayWithOffset(actionName, x, y);
+            _actionPlayer.QueueReplayWithOffset(script, actionName, x, y);
             WaitForActions();
         }
 
-        private bool RoiVisible(string name)
+        private bool RoiVisible(string script, string name)
         {
             CheckAbort();
-            bool found = _roiDetector.TryFindRoi(name, out RoiDetector.DetectedRoiInfo roiInfo);
-            if (found) { _roiDetector.ProcessReadAreas(name, roiInfo); }
+            bool found = _roiDetector.TryFindRoi(script, name, out RoiDetector.DetectedRoiInfo roiInfo);
+            if (found) { _roiDetector.ProcessReadAreas(script, name, roiInfo); }
             return found;
         }
 
-        private void QueueAction(string actionName, string? roiName)
+        // An image or action the script does not have is an error out of the
+        // detector or the player: it reaches the script as an error at its line.
+        private void QueueAction(string script, string actionName, string? roiName)
         {
             if (!_enabled && !_evaluating) { return; }
             if (roiName == null)
             {
-                _actionPlayer.QueueReplay(actionName);
+                _actionPlayer.QueueReplay(script, actionName);
             }
             else
             {
-                _roiDetector.TryFindRoi(roiName, out RoiDetector.DetectedRoiInfo roiInfo);
+                _roiDetector.TryFindRoi(script, roiName, out RoiDetector.DetectedRoiInfo roiInfo);
                 if (roiInfo.RoiName == null)
                 {
-                    Logger.Error($"ROI '{roiName}' not found in detection results");
+                    // no picture of the screen yet: there is no place to act at
                     return;
                 }
 
-                _actionPlayer.QueueReplayWithOffset(actionName, roiInfo.ClickPoint.X, roiInfo.ClickPoint.Y);
+                _actionPlayer.QueueReplayWithOffset(script, actionName, roiInfo.ClickPoint.X, roiInfo.ClickPoint.Y);
             }
 
             WaitForActions();
@@ -602,10 +561,9 @@ namespace Garden.Bots
             CheckAbort();
         }
 
-        private int GetOcrInt(string key)
+        private int GetOcrInt(string script, string key)
         {
-            var snapshot = _roiDetector.Snapshot;
-            if (snapshot.OcrReadings.TryGetValue(key, out string? text) && text != null)
+            if (_roiDetector.TryGetReading(script, key, out string text))
             {
                 string digits = "";
                 foreach (char c in text) { if (c >= '0' && c <= '9') { digits += c; } }
@@ -617,10 +575,9 @@ namespace Garden.Bots
             return -1;
         }
 
-        private string GetOcrStr(string key)
+        private string GetOcrStr(string script, string key)
         {
-            var snapshot = _roiDetector.Snapshot;
-            if (snapshot.OcrReadings.TryGetValue(key, out string? text) && text != null)
+            if (_roiDetector.TryGetReading(script, key, out string text))
             {
                 return text;
             }
@@ -628,13 +585,12 @@ namespace Garden.Bots
             return "";
         }
 
-        private double GetRoiScore(string roiName)
+        private double GetRoiScore(string script, string roiName)
         {
-            _roiDetector.TryFindRoi(roiName, out RoiDetector.DetectedRoiInfo roiInfo);
+            _roiDetector.TryFindRoi(script, roiName, out RoiDetector.DetectedRoiInfo roiInfo);
             if (roiInfo.RoiName == null)
             {
-                Logger.Warn($"getRoiScore: ROI '{roiName}' not found");
-                return double.MaxValue;
+                return double.MaxValue;     // no picture of the screen yet
             }
             return roiInfo.Score;
         }
@@ -650,8 +606,11 @@ namespace Garden.Bots
                     Interlocked.CompareExchange(ref _rescanAt, 0, rescanAt);   // a change since then keeps its own time
                     Rescan();
                 }
-                var use = Interlocked.Exchange(ref _pendingUse, null);
-                if (use != null) { ShowScripts(use); }
+                if (_showScripts)
+                {
+                    _showScripts = false;
+                    ListScripts();
+                }
                 var evalCode = Interlocked.Exchange(ref _pendingEval, null);
                 if (evalCode != null) { RunEval(evalCode); }
                 if (_showTasks)
@@ -668,12 +627,12 @@ namespace Garden.Bots
                     {
                         _held = true;
                         Console.WriteLine("[Garden] bot paused (between tasks)");
-                        _roiDetector.LogEvent("(engine) PAUSED between tasks");
+                        _log.Noticed("PAUSED between tasks");
                     }
                     Thread.Sleep(100);
                     continue;
                 }
-                if (_held) { _held = false; _roiDetector.LogEvent("(engine) RESUMED"); }
+                if (_held) { _held = false; _log.Noticed("RESUMED"); }
                 _pollDepth = 0;   // a task that unwound mid-poll (stop, error) can't leave it stuck
                 TaskLoop.Pass pass = _taskLoop.Step(Judge);
                 if (pass == TaskLoop.Pass.Cancelled) { break; }

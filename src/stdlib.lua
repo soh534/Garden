@@ -1,9 +1,9 @@
 -- Garden stdlib: generic combinators over the engine primitives.
 -- Loaded before the user script. Everything here is pure composition of
 -- roiVisible / queueAction / queueActionAt / waitMs / log — no engine state,
--- no references to any user-recorded action or ROI names. The user script
--- binds conveniences to its own recorded data, e.g.:
---     function clickIf(name, ms) return doIf(name, "click", ms) end
+-- no references to any user-recorded action or ROI names. A script binds
+-- conveniences of its own, e.g. with the engine's own "tap" action:
+--     function tapIf(name, ms) return doIf(name, "tap", ms) end
 
 -- If roiName is visible: replay actionName offset to it, wait, return true.
 function doIf(roiName, actionName, ms)

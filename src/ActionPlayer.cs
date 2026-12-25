@@ -26,7 +26,7 @@ namespace Garden
             public int WaitMs { get; set; } = 0;
         }
 
-        private readonly string _actionDirectory;
+        private readonly Scripts _scripts;
         private readonly ConcurrentQueue<MouseEvent> _actionQueue;
 
         // real time information of executing action
@@ -44,10 +44,39 @@ namespace Garden
         // True when no queued action events remain to play.
         public bool IsIdle => _actionQueue.IsEmpty;
 
-        public ActionPlayer(string actionDirectory, ConcurrentQueue<MouseEvent> actionQueue)
+        public ActionPlayer(Scripts scripts, ConcurrentQueue<MouseEvent> actionQueue)
         {
-            _actionDirectory = actionDirectory;
+            _scripts = scripts;
             _actionQueue = actionQueue;
+        }
+
+        // Two actions come with the engine and need no recording, so every
+        // script has them and none can record over them:
+        //   tap    a short press at a place
+        //   back   the BACK key
+        // Everything else is a recording in the script's own actions folder.
+        public const string Tap = "tap";
+        public const string Back = "back";
+        private const int TapPressMs = 187;
+        private const int BackKeyMs = 48;
+
+        public static bool IsBuiltIn(string actionName) => actionName == Tap || actionName == Back;
+
+        private static List<MouseEvent> BuiltIn(string actionName)
+        {
+            DateTime at = DateTime.UnixEpoch;
+            bool key = actionName == Back;
+            int ms = key ? BackKeyMs : TapPressMs;
+            return new List<MouseEvent>
+            {
+                new MouseEvent { Timestamp = at, IsMouseDown = true, IsRightClick = key },
+                new MouseEvent { Timestamp = at.AddMilliseconds(ms), IsMouseDown = false, IsRightClick = key },
+            };
+        }
+
+        public bool Has(string script, string actionName)
+        {
+            return IsBuiltIn(actionName) || File.Exists(Path.Combine(_scripts.ActionDir(script), $"{actionName}.json"));
         }
 
         private class StoredEvent
@@ -60,15 +89,19 @@ namespace Garden
             public bool IsRightClick { get; set; }
         }
 
-        private List<MouseEvent>? LoadAction(string actionName)
+        // The one place a name becomes events to send. A name the script does
+        // not have is an error, never "nothing happens".
+        private List<MouseEvent> LoadAction(string script, string actionName)
         {
-            string actionFileName = $"{actionName}.json";
-            string filePath = Path.Combine(_actionDirectory, actionFileName);
+            if (IsBuiltIn(actionName))
+            {
+                return BuiltIn(actionName);
+            }
+            string filePath = Path.Combine(_scripts.ActionDir(script), $"{actionName}.json");
 
             if (!File.Exists(filePath))
             {
-                Logger.Error($"Action file not found: {filePath}");
-                return null;
+                throw new InvalidOperationException($"{script} has no action called '{actionName}' (looked in {script}/actions)");
             }
 
             try
@@ -78,8 +111,7 @@ namespace Garden
 
                 if (stored == null || stored.Count == 0)
                 {
-                    Logger.Info($"No events found in {actionName}");
-                    return null;
+                    throw new InvalidOperationException($"{script}'s action '{actionName}' holds no events");
                 }
 
                 int w = InputManager.PhoneWidth;
@@ -103,31 +135,27 @@ namespace Garden
             }
         }
 
-        public void ListActions()
+        public void ListActions(string script)
         {
-            if (!Directory.Exists(_actionDirectory))
-            {
-                Console.WriteLine("No actions found (directory doesn't exist)");
-                return;
-            }
-            var files = Directory.GetFiles(_actionDirectory, "*.json")
-                .Select(Path.GetFileNameWithoutExtension)
-                .OrderBy(n => n)
-                .ToList();
-            if (files.Count == 0)
-            {
-                Console.WriteLine("No actions found");
-                return;
-            }
-            Console.WriteLine($"\nAvailable actions ({files.Count}):");
+            string dir = _scripts.ActionDir(script);
+            var files = Directory.Exists(dir)
+                ? Directory.GetFiles(dir, "*.json")
+                    .Select(Path.GetFileNameWithoutExtension)
+                    .Where(n => n != null && !IsBuiltIn(n))
+                    .OrderBy(n => n)
+                    .ToList()
+                : new List<string?>();
+            Console.WriteLine($"\nActions of {script} ({files.Count + 2}):");
             Console.WriteLine("==========================================");
+            Console.WriteLine($"  {Tap}    (comes with the engine)");
+            Console.WriteLine($"  {Back}   (comes with the engine)");
             foreach (var name in files) { Console.WriteLine($"  {name}"); }
             Console.WriteLine("==========================================\n");
         }
 
-        public void RemoveAction(string actionName)
+        public void RemoveAction(string script, string actionName)
         {
-            string filePath = Path.Combine(_actionDirectory, $"{actionName}.json");
+            string filePath = Path.Combine(_scripts.ActionDir(script), $"{actionName}.json");
             if (File.Exists(filePath))
             {
                 File.Delete(filePath);
@@ -139,10 +167,13 @@ namespace Garden
             }
         }
 
-        public void QueueReplay(string actionName)
+        public void QueueReplay(string script, string actionName)
         {
-            var events = LoadAction(actionName);
-            if (events == null) return;
+            if (actionName == Tap)
+            {
+                throw new InvalidOperationException("tap needs a place: queueActionAt(\"tap\", image)");
+            }
+            var events = LoadAction(script, actionName);
 
             Logger.Info($"Queueing {events.Count} events for replay");
             events[0].IsFirstInBatch = true;
@@ -157,10 +188,9 @@ namespace Garden
             _actionQueue.Enqueue(new MouseEvent { WaitMs = ms });
         }
 
-        public void QueueReplayWithOffset(string actionName, int roiCenterX, int roiCenterY)
+        public void QueueReplayWithOffset(string script, string actionName, int roiCenterX, int roiCenterY)
         {
-            var events = LoadAction(actionName);
-            if (events == null || events.Count == 0) return;
+            var events = LoadAction(script, actionName);
 
             var firstEvent = events[0];
             int offsetX = roiCenterX - firstEvent.X;
@@ -177,6 +207,7 @@ namespace Garden
                     Y = evt.Y + offsetY,
                     IsMouseDown = evt.IsMouseDown,
                     IsMouseMove = evt.IsMouseMove,
+                    IsRightClick = evt.IsRightClick,     // a key has no place: it is the same key anywhere
                     IsFirstInBatch = evt == events[0]
                 };
                 _actionQueue.Enqueue(modifiedEvent);
