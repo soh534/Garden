@@ -454,12 +454,18 @@ namespace Garden
                     DrawCreatingRoi(displayFrame, _roiRecorder);
                     if (!_roiRecorder.IsRecording)
                     {
-                        DrawAction(displayFrame);
+                        long now = Stopwatch.GetTimestamp();
+                        bool readFresh = now - snapshot.ReadAt < RoiDetector.MarkLife;
                         DrawDetectedRois(displayFrame, snapshot);
-                        DrawReadAreas(displayFrame, snapshot);
-                        DrawBotStatus(displayFrame, snapshot);
-                        DrawRoiScores(displayFrame, snapshot);
-                        DrawProfiler(displayFrame, snapshot);
+                        DrawFound(displayFrame, snapshot.Marks, now);
+                        if (readFresh)
+                        {
+                            DrawReadAreas(displayFrame, snapshot);
+                        }
+                        DrawAction(displayFrame);       // the touch is drawn over what it touches
+                        int line = DrawBotStatus(displayFrame, snapshot);
+                        line = DrawProfiler(displayFrame, snapshot, readFresh, line);
+                        DrawRoiScores(displayFrame, snapshot, line);
                     }
                     Cv2.ImShow("Captured Frame", displayFrame);
                     Cv2.WaitKey(1);
@@ -503,6 +509,39 @@ namespace Garden
                 var (x, y) = InputManager.PhoneToDisplay(cursorPos.Value.X, cursorPos.Value.Y, frame.Width, frame.Height);
                 Cv2.Circle(frame, new OpenCvSharp.Point(x, y), 10, Scalar.Red, 2);
             }
+        }
+
+        // What the bot's own looks found, while it is fresh: a box where the
+        // image is, its name and score above it, a dot where a tap on it lands.
+        public static void DrawFound(Mat frame, IReadOnlyList<RoiDetector.Mark> marks, long now)
+        {
+            foreach (RoiDetector.Mark m in marks)
+            {
+                if (now - m.At >= RoiDetector.MarkLife)
+                {
+                    continue;
+                }
+                var (x, y) = InputManager.PhoneToDisplay(m.Box.X, m.Box.Y, frame.Width, frame.Height);
+                var (w, h) = InputManager.PhoneToDisplay(m.Box.Width, m.Box.Height, frame.Width, frame.Height);
+                var box = new Rect(x, y, w, h);
+                Cv2.Rectangle(frame, box, Scalar.Black, 5);
+                Cv2.Rectangle(frame, box, Scalar.LimeGreen, 3);
+                double scale = frame.Height / 2600.0;       // the label keeps its size against the picture
+                int above = box.Y - 10, below = box.Y + box.Height + (int)(40 * scale) + 6;
+                Say(frame, m.Label, box.X, above > 40 * scale ? above : below, Scalar.LimeGreen, scale, 2);
+                var (cx, cy) = InputManager.PhoneToDisplay(m.Click.X, m.Click.Y, frame.Width, frame.Height);
+                Cv2.Circle(frame, new OpenCvSharp.Point(cx, cy), 7, Scalar.Black, -1);
+                Cv2.Circle(frame, new OpenCvSharp.Point(cx, cy), 5, Scalar.LimeGreen, -1);
+            }
+        }
+
+        // a line of text on a dark backing, so it reads on any screen; `y` is its baseline
+        private static void Say(Mat frame, string text, int x, int y, Scalar color, double scale, int thickness)
+        {
+            OpenCvSharp.Size size = Cv2.GetTextSize(text, HersheyFonts.HersheySimplex, scale, thickness, out int baseline);
+            x = Math.Max(4, Math.Min(x, frame.Width - size.Width - 4));
+            Cv2.Rectangle(frame, new Rect(x - 4, y - size.Height - 4, size.Width + 8, size.Height + baseline + 6), Scalar.Black, -1);
+            Cv2.PutText(frame, text, new OpenCvSharp.Point(x, y), HersheyFonts.HersheySimplex, scale, color, thickness, LineTypes.AntiAlias);
         }
 
         private void DrawCreatingRoi(Mat frame, RoiRecorder roiRecorder)
@@ -568,26 +607,31 @@ namespace Garden
             }
         }
 
-        private void DrawProfiler(Mat frame, RoiDetector.DetectionSnapshot snapshot)
+        // The status lines stack from the top, each under the one before: every
+        // one of these takes the line it starts on and gives back the next free one.
+        private const int LineHeight = 24;
+
+        private int DrawProfiler(Mat frame, RoiDetector.DetectionSnapshot snapshot, bool readFresh, int y)
         {
             double total = _msCapture + _msDraw;
             double fps = total > 0 ? 1000.0 / total : 0;
-            Cv2.PutText(frame, $"FPS:{fps:F0} Cap:{_msCapture:F1}ms Draw:{_msDraw:F1}ms",
-                new OpenCvSharp.Point(10, 40), HersheyFonts.HersheySimplex, 0.5, Scalar.White, 2);
+            Say(frame, $"FPS:{fps:F0} Cap:{_msCapture:F1}ms Draw:{_msDraw:F1}ms", 10, y, Scalar.White, 0.5, 2);
+            y += LineHeight;
 
-            int y = 60;
-            foreach (var (key, val) in snapshot.OcrReadings)
+            if (readFresh)
             {
-                Cv2.PutText(frame, $"  ocr {key}: {val}",
-                    new OpenCvSharp.Point(10, y), HersheyFonts.HersheySimplex, 0.5, Scalar.Cyan, 2);
-                y += 20;
+                foreach (var (key, val) in snapshot.OcrReadings)
+                {
+                    Say(frame, $"ocr {key}: {val}", 10, y, Scalar.Cyan, 0.5, 2);
+                    y += LineHeight;
+                }
             }
+            return y;
         }
 
-        private void DrawRoiScores(Mat frame, RoiDetector.DetectionSnapshot snapshot)
+        private void DrawRoiScores(Mat frame, RoiDetector.DetectionSnapshot snapshot, int y)
         {
             int x = 10;
-            int y = 60;
             int colorIdx = 0;
             foreach (var kv in snapshot.LatestScores)
             {
@@ -598,14 +642,14 @@ namespace Garden
             }
         }
 
-        private void DrawBotStatus(Mat frame, RoiDetector.DetectionSnapshot snapshot)
+        private int DrawBotStatus(Mat frame, RoiDetector.DetectionSnapshot snapshot)
         {
             string waitTarget = snapshot.WaitingForRoi ?? "none";
             bool found = snapshot.WaitingRoiResult.HasValue;
             Scalar color = found ? Scalar.LimeGreen : Scalar.Yellow;
             string status = !_isBotEnabled ? "OFF" : _bot.IsHeld ? "PAUSED" : _bot.PauseRequested ? "PAUSING" : "ON";
-            Cv2.PutText(frame, $"Bot:{status} Waiting:{waitTarget} [{(found ? "FOUND" : "searching")}]",
-                new OpenCvSharp.Point(10, 20), HersheyFonts.HersheySimplex, 0.5, color, 2);
+            Say(frame, $"Bot:{status} Waiting:{waitTarget} [{(found ? "FOUND" : "searching")}]", 10, 20, color, 0.5, 2);
+            return 20 + LineHeight;
         }
     }
 }

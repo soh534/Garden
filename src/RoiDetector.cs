@@ -1,5 +1,6 @@
 using NLog;
 using OpenCvSharp;
+using System.Diagnostics;
 using System.Text.Json;
 
 namespace Garden
@@ -45,12 +46,22 @@ namespace Garden
             public double Score;
         }
 
+        // Something a script's look found, kept for the capture window: where it
+        // is on the phone's picture, and when it was seen. A mark is true of the
+        // picture it was made on, so it is shown only while it is fresh.
+        public record Mark(string Key, string Label, Rect Box, Point Click, long At);
+
+        // how long a mark, or something read off the screen, counts as fresh
+        public static readonly long MarkLife = Stopwatch.Frequency;
+
         public record DetectionSnapshot(
             string? WaitingForRoi,
             DetectedRoiInfo? WaitingRoiResult,
             Dictionary<string, string> OcrReadings,
             Dictionary<string, Rect> ReadAreaRects,
-            Dictionary<string, RoiScanResult> LatestScores
+            Dictionary<string, RoiScanResult> LatestScores,
+            IReadOnlyList<Mark> Marks,
+            long ReadAt                 // when OcrReadings were read (Stopwatch ticks)
         );
 
         public record RoiScanResult(
@@ -88,8 +99,29 @@ namespace Garden
         private Mat? _latestFrame;
         private readonly object _frameLock = new();
 
-        private volatile DetectionSnapshot _snapshot = new(null, null, new(), new(), new Dictionary<string, RoiScanResult>());
+        private volatile DetectionSnapshot _snapshot = new(null, null, new(), new(), new Dictionary<string, RoiScanResult>(), Array.Empty<Mark>(), 0);
         public DetectionSnapshot Snapshot => _snapshot;
+        private readonly object _snapshotLock = new();
+
+        // Every change to the snapshot is made here, from the snapshot as it
+        // stands, so the bot's looks and the scan cannot undo each other's part.
+        private void Change(Func<DetectionSnapshot, DetectionSnapshot> change)
+        {
+            lock (_snapshotLock)
+            {
+                _snapshot = change(_snapshot);
+            }
+        }
+
+        // A look at an image replaces what was marked for that image: where it
+        // was found now, or nothing if it was not. Marks that are no longer
+        // fresh are dropped here, so the list holds only what can be shown.
+        private static IReadOnlyList<Mark> Marked(IReadOnlyList<Mark> marks, string key, IEnumerable<Mark> found, long now)
+        {
+            var kept = marks.Where(m => m.Key != key && now - m.At < MarkLife).ToList();
+            kept.AddRange(found);
+            return kept;
+        }
 
         private volatile bool _scanEnabled = false;
         public bool ScanEnabled => _scanEnabled;
@@ -99,7 +131,7 @@ namespace Garden
             if (!on)
             {
                 // Blank the overlay scores so stale values aren't shown while the scan is off.
-                _snapshot = new DetectionSnapshot(_snapshot.WaitingForRoi, _snapshot.WaitingRoiResult, _snapshot.OcrReadings, _snapshot.ReadAreaRects, new Dictionary<string, RoiScanResult>());
+                Change(s => s with { LatestScores = new Dictionary<string, RoiScanResult>() });
             }
         }
 
@@ -239,9 +271,11 @@ namespace Garden
             try
             {
                 double best = double.NaN;
+                Size size;
                 lock (_roiMatsLock)
                 {
                     Require(script, name, out RoiData roiData, out Mat roiMat);
+                    size = roiMat.Size();
                     double threshold = roiData.threshold ?? TemplateThreshold;
 
                     if (roiData.fixedLocation)
@@ -270,6 +304,10 @@ namespace Garden
                     }
                 }
                 matches.Sort((a, b) => a.Y.CompareTo(b.Y));
+                long now = Stopwatch.GetTimestamp();
+                string key = script + "/" + name;
+                var found = matches.Select(m => new Mark(key, $"{name} {m.Score:F4}", new Rect(m.X, m.Y, size.Width, size.Height), new Point(m.ClickX, m.ClickY), now)).ToList();
+                Change(s => s with { Marks = Marked(s.Marks, key, found, now) });
                 string bestText = double.IsNaN(best) ? "n/a" : best.ToString("F4");
                 _log.Saw(script, $"FIND  {name}  n={matches.Count}  best={bestText}", name + "|find" + matches.Count);
                 return matches;
@@ -312,8 +350,16 @@ namespace Garden
 
             try
             {
-                bool found = TryFindRoiInFrame(frame, script, name, out info);
-                _snapshot = new DetectionSnapshot(name, found ? info : null, _snapshot.OcrReadings, _snapshot.ReadAreaRects, _snapshot.LatestScores);
+                bool found = TryFindRoiInFrame(frame, script, name, out info, out Rect box);
+                DetectedRoiInfo seen = info;
+                long now = Stopwatch.GetTimestamp();
+                string key = script + "/" + name;
+                var marks = new List<Mark>();
+                if (found)
+                {
+                    marks.Add(new Mark(key, $"{name} {seen.Score:F4}", box, seen.ClickPoint, now));
+                }
+                Change(s => s with { WaitingForRoi = name, WaitingRoiResult = found ? seen : null, Marks = Marked(s.Marks, key, marks, now) });
                 _log.Saw(script, $"{(found ? "HIT " : "miss")}  {name}  score={info.Score:F4}", name + "|" + found);
                 return found;
             }
@@ -323,7 +369,7 @@ namespace Garden
             }
         }
 
-        private bool TryFindRoiInFrame(Mat frame, string script, string name, out DetectedRoiInfo info)
+        private bool TryFindRoiInFrame(Mat frame, string script, string name, out DetectedRoiInfo info, out Rect box)
         {
             info = default;
             lock (_roiMatsLock)
@@ -332,6 +378,7 @@ namespace Garden
 
                 DetectRoi(frame, roiMat, roiData, out double score,
                     out int minLocX, out int minLocY, out int centerX, out int centerY);
+                box = new Rect(minLocX, minLocY, roiMat.Width, roiMat.Height);
                 int clickX = roiData.clickOffsetX.HasValue ? minLocX + roiData.clickOffsetX.Value : centerX;
                 int clickY = roiData.clickOffsetY.HasValue ? minLocY + roiData.clickOffsetY.Value : centerY;
 
@@ -386,7 +433,7 @@ namespace Garden
                     }
 
                     _readingsOf = script;
-                    _snapshot = new DetectionSnapshot(_snapshot.WaitingForRoi, _snapshot.WaitingRoiResult, ocrReadings, readAreaRects, _snapshot.LatestScores);
+                    Change(s => s with { OcrReadings = ocrReadings, ReadAreaRects = readAreaRects, ReadAt = Stopwatch.GetTimestamp() });
                 }
             }
             finally
@@ -551,10 +598,12 @@ namespace Garden
                 // Drop overlay entries for images no longer there (e.g. after `roi remove`)
                 if (script == _scanned)
                 {
-                    var pruned = _snapshot.LatestScores
-                        .Where(kv => set.Data.ContainsKey(kv.Key))
-                        .ToDictionary(kv => kv.Key, kv => kv.Value);
-                    _snapshot = new DetectionSnapshot(_snapshot.WaitingForRoi, _snapshot.WaitingRoiResult, _snapshot.OcrReadings, _snapshot.ReadAreaRects, pruned);
+                    Change(s => s with
+                    {
+                        LatestScores = s.LatestScores
+                            .Where(kv => set.Data.ContainsKey(kv.Key))
+                            .ToDictionary(kv => kv.Key, kv => kv.Value)
+                    });
                 }
                 return problem;
             }
@@ -616,7 +665,7 @@ namespace Garden
                         {
                             // another script's scores are not this one's
                             _scanned = script;
-                            _snapshot = new DetectionSnapshot(_snapshot.WaitingForRoi, _snapshot.WaitingRoiResult, _snapshot.OcrReadings, _snapshot.ReadAreaRects, new Dictionary<string, RoiScanResult>());
+                            Change(s => s with { LatestScores = new Dictionary<string, RoiScanResult>() });
                         }
                         names = SetOf(script).Data.Keys.ToList();
                     }
@@ -655,8 +704,7 @@ namespace Garden
                             }
                             var result = new RoiScanResult(score, detected, centerX, centerY, clickX, clickY, readings);
                             if (!_scanEnabled) { break; }
-                            var updated = new Dictionary<string, RoiScanResult>(_snapshot.LatestScores) { [name] = result };
-                            _snapshot = new DetectionSnapshot(_snapshot.WaitingForRoi, _snapshot.WaitingRoiResult, _snapshot.OcrReadings, _snapshot.ReadAreaRects, updated);
+                            Change(s => s with { LatestScores = new Dictionary<string, RoiScanResult>(s.LatestScores) { [name] = result } });
                         }
                         finally { matClone?.Dispose(); }
                     }
