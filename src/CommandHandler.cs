@@ -63,14 +63,51 @@ namespace Garden
                 case "action":
                     switch (verb)
                     {
+                        // What a person does on the mirror window is taken as it
+                        // happens when the command leaves the time out, and from
+                        // the video ring's input log when the command gives it.
                         case "record":
-                            bool isPath = parts.Length > 2 && parts[2].ToLowerInvariant() == "path";
-                            string? recName = isPath
-                                ? (parts.Length > 3 ? string.Join(' ', parts.Skip(3)).Trim() : null)
-                                : (parts.Length > 2 ? string.Join(' ', parts.Skip(2)).Trim() : null);
-                            if (recName == null) { Console.WriteLine("Usage: action record <name>  |  action record path <name>"); break; }
-                            _actionRecorder.StartRecording(isPath, recName);
+                        {
+                            const string usage = "Usage: action record [path] <name>  (then do it on the mirror window)  |  action record [path] <name> from <time> to <time>";
+                            var rest = parts.Skip(2).ToList();
+                            bool isPath = rest.Count > 0 && rest[0].ToLowerInvariant() == "path";
+                            if (isPath) { rest.RemoveAt(0); }
+                            bool stretch = rest.Count >= 4 && rest[^4].ToLowerInvariant() == "from" && rest[^2].ToLowerInvariant() == "to";
+                            if (rest.Count == 0 || (stretch && rest.Count == 4))
+                            {
+                                Console.WriteLine(usage);
+                            }
+                            else if (!stretch)
+                            {
+                                _actionRecorder.StartRecording(isPath, string.Join(' ', rest));
+                            }
+                            else if (VideoRing.TryTime(rest[^3], out DateTime from) && VideoRing.TryTime(rest[^1], out DateTime to) && from <= to)
+                            {
+                                string name = string.Join(' ', rest.Take(rest.Count - 4));
+                                Task.Run(() =>      // the log is files: read off this thread
+                                {
+                                    try
+                                    {
+                                        List<PhoneInput> inputs = VideoRing.Inputs(_imageSavePath, from, to, out int unread);
+                                        if (unread > 0)
+                                        {
+                                            Console.WriteLine($"{unread} lines of the input log could not be read.");
+                                        }
+                                        _actionRecorder.RecordFrom(isPath, name, inputs, $"from {VideoRing.Time(from)} to {VideoRing.Time(to)}");
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        Console.WriteLine($"The input log could not be read: {ex.Message}");
+                                    }
+                                });
+                            }
+                            else
+                            {
+                                Console.WriteLine(usage);
+                                Console.WriteLine($"       <time> is written as the input log writes it, for example {VideoRing.Time(DateTime.Now)}; the first is not after the second");
+                            }
                             break;
+                        }
                         case "reset":
                             _actionRecorder.ResetRecording();
                             break;
@@ -347,6 +384,10 @@ namespace Garden
             Console.WriteLine("  image save <filename.png>   - Save screenshot");
             Console.WriteLine("  action record <name>        - Start recording what you do on the mirror window (presses and releases)");
             Console.WriteLine("  action record path <name>   - The same, keeping the path of each drag");
+            Console.WriteLine("  action record [path] <name> from <time> to <time>");
+            Console.WriteLine("                              - The same from what was already done on the mirror window: the");
+            Console.WriteLine("                                inputs the video ring kept from one time to the other, each");
+            Console.WriteLine("                                written as its line in <segment>.inputs writes it");
             Console.WriteLine("  action reset                - Clear recorded events (stay recording)");
             Console.WriteLine("  action stop                 - Stop recording and save");
             Console.WriteLine("  action replay <name>        - Replay an action");

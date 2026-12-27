@@ -170,6 +170,7 @@ name.
 | `ocr read <png\|dir> [lang]` | Run the live OCR pipeline on saved crops — verify a read-area offline against known values |
 | `action record <name>` | Record a touch action: do it on the mirror window (linear clicks) |
 | `action record path <name>` | The same, keeping the path of each drag (freehand path — required for swipes/gestures) |
+| `action record [path] <name> from <time> to <time>` | The same from what was already done on the mirror window: the inputs the video ring kept from one time to the other (see [Video ring](#video-ring)) |
 | `action reset` | Clear the current recording buffer |
 | `action stop` | Stop recording and save |
 | `action replay <name>` | Replay a saved action |
@@ -206,6 +207,12 @@ picture, or from one frame of a recording, instead: for example a segment of
 the video ring, which holds the phone's screen exactly as the engine saw it. A
 name that is not a full path is looked for in `GARDEN_DATA/images`, where
 `image save` and the video ring put theirs.
+
+An action is what a person does on the mirror window. Leave the time out and
+`action record` takes it as it happens, until `action stop`; end the command
+with `from <time> to <time>` and it takes what was done in that stretch from
+the video ring's input log, at once. The same inputs make the same action
+either way.
 
 ### From another program
 
@@ -487,9 +494,11 @@ Every input sent to the phone is kept with the pictures. Beside a segment sits
 open one:
 
 ```json
-{"time":"03-14 09:26:53.589","frame":212,"who":"mirror","what":"down","x":540,"y":1210}
+{"time":"2026-03-14T09:26:53.589+09:00","frame":212,"who":"mirror","what":"down","x":540,"y":1210}
 ```
 
+- `time`: when it was sent -- the whole instant, with its year and time zone,
+  to the millisecond.
 - `who`: `bot` for the engine's own inputs, `mirror` for a person's on the
   mirror window.
 - `what`: `down` / `move` / `up` for a touch, `scroll` (with `h` and `v`),
@@ -507,7 +516,10 @@ at a segment's first input, and is copied and deleted with its segment.
 
 So going through an app by hand on the mirror window leaves, with no command,
 the video and where each press landed; `roi record <name> <x> <y> <w> <h> from
-video_ring/<segment> frame <n>` then cuts an image around one.
+video_ring/<segment> frame <n>` then cuts an image around one, and `action
+record path <name> from <time> to <time>` makes an action of a swipe, the two
+times being those of its first and last lines. The stretch must hold whole
+touches: one that begins or ends in the middle of a touch makes no action.
 
 ## Capture resilience
 
@@ -539,7 +551,8 @@ own detection does not depend on it.
   linear recordings carry no movement events and won't register as gestures.
 - **One report of what a person did** — a recorded action is made from the
   mirror's own report of the inputs it sent, the report the video ring keeps,
-  so the two cannot disagree. The mouse of the computer is listened to only
+  so the two cannot disagree; recording as it happens and recording from the
+  ring's log afterwards feed the same maker. The mouse of the computer is listened to only
   while an ROI is being recorded, and only on the capture window, which has no
   other way to say where it was clicked.
 - **Single-threaded ffmpeg decode (`-threads 1`)** — frame-threading buffers

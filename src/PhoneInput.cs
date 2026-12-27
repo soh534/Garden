@@ -26,8 +26,15 @@ namespace Garden
 
         // When it was sent, as known where the input is first seen: by the
         // engine as it sends its own, by the reader of the mirror's report.
-        // Everything that keeps the input keeps this time.
-        public DateTime At { get; } = DateTime.Now;
+        // Everything that keeps the input keeps this time. It is whole
+        // milliseconds, which is what the input log writes, so an input read
+        // back from the log is the input that was written.
+        public DateTime At { get; init; } = WholeMilliseconds(DateTime.Now);
+
+        private static DateTime WholeMilliseconds(DateTime time)
+        {
+            return new DateTime(time.Ticks - time.Ticks % TimeSpan.TicksPerMillisecond, time.Kind);
+        }
 
         // The keys that have a name here are the ones that are not characters.
         // Any other key is text someone typed -- a password, perhaps -- and is

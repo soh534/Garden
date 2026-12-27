@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using NLog;
@@ -13,7 +14,8 @@ namespace Garden
     // IO failure disables the ring, not the stream.
     // Beside a segment sits <segment>.inputs: every input sent to the phone
     // while it was the open one, each with the frame that was then the newest
-    // picture. It is made, copied and deleted with its segment.
+    // picture. It is made, copied and deleted with its segment. The files of
+    // all the segments together are the input log, which Inputs() reads.
     internal class VideoRing
     {
         private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
@@ -42,9 +44,66 @@ namespace Garden
         // the file that holds a segment's inputs
         public static string InputsOf(string segment) => Path.ChangeExtension(segment, ".inputs");
 
+        private static string DirIn(string baseDir) => Path.Combine(baseDir, "video_ring");
+
+        // An input's time as the log writes it and reads it back: the whole
+        // instant -- year and time zone too -- to the millisecond, so that a
+        // stretch of the log can be named by the times of its ends.
+        private const string TimeFormat = "yyyy-MM-dd'T'HH:mm:ss.fffzzz";
+
+        public static string Time(DateTime at) => at.ToString(TimeFormat, CultureInfo.InvariantCulture);
+
+        public static bool TryTime(string text, out DateTime at)
+        {
+            bool read = DateTimeOffset.TryParseExact(text, TimeFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTimeOffset instant);
+            at = instant.LocalDateTime;
+            return read;
+        }
+
+        // Every input the ring under `baseDir` holds from `from` to `to`, both
+        // included, in the order they were sent. `unread` counts the lines
+        // that could not be read.
+        public static List<PhoneInput> Inputs(string baseDir, DateTime from, DateTime to, out int unread)
+        {
+            unread = 0;
+            var found = new List<PhoneInput>();
+            foreach (string file in Directory.GetFiles(DirIn(baseDir), "*.inputs").OrderBy(f => f, StringComparer.Ordinal))
+            {
+                FileStream stream;
+                try
+                {
+                    // the open segment's file is being written to; an old one may go at any moment
+                    stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                }
+                catch (FileNotFoundException)
+                {
+                    continue;       // the ring dropped that segment since the folder was listed
+                }
+                using var reader = new StreamReader(stream);
+                while (reader.ReadLine() is string text)
+                {
+                    InputLine? line = null;
+                    try
+                    {
+                        line = JsonSerializer.Deserialize<InputLine>(text, InputJson);
+                    }
+                    catch (JsonException) { }
+                    if (line?.Time == null || line.Who == null || line.What == null || !TryTime(line.Time, out DateTime at))
+                    {
+                        unread++;
+                    }
+                    else if (at >= from && at <= to)
+                    {
+                        found.Add(new PhoneInput(line.Who, line.What, line.X, line.Y, line.Name, line.H, line.V) { At = at });
+                    }
+                }
+            }
+            return found.OrderBy(input => input.At).ToList();
+        }
+
         public VideoRing(string baseDir)
         {
-            _dir = Path.Combine(baseDir, "video_ring");
+            _dir = DirIn(baseDir);
             Directory.CreateDirectory(_dir);
             // Retention is derived from the DIRECTORY, not from this process's
             // memory. The queue used to start empty on every launch, so the ring
@@ -143,7 +202,7 @@ namespace Garden
                         _inputs = new StreamWriter(new FileStream(InputsOf(_segment.Name), FileMode.Append, FileAccess.Write, FileShare.Read));
                         _inputs.AutoFlush = true;
                     }
-                    var line = new InputLine($"{input.At:MM-dd HH:mm:ss.fff}", _frames - 1, input.Who, input.What, input.X, input.Y, input.Name, input.H, input.V);
+                    var line = new InputLine(Time(input.At), _frames - 1, input.Who, input.What, input.X, input.Y, input.Name, input.H, input.V);
                     _inputs.WriteLine(JsonSerializer.Serialize(line, InputJson));
                 }
                 catch (Exception ex)
