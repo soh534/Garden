@@ -19,6 +19,7 @@ namespace Garden
         private readonly MouseEventRecorder _mouseRecorder;
         private readonly ActionPlayer _actionPlayer;
         private readonly RoiRecorder _roiRecorder;
+        private readonly RoiStore _roiStore;
         private readonly RoiDetector _roiDetector;
         private readonly WindowPositionManager _windowPosManager;
 
@@ -75,7 +76,7 @@ namespace Garden
         public bool ScanEnabled => _roiDetector.ScanEnabled;
         public void OcrRead(string path, string? lang) => _roiDetector.OcrRead(path, lang);
 
-        public FrameManager(string imageSavePath, Scripts scripts, Logbook log, LuaBot bot, MouseEventRecorder mouseRecorder, ActionPlayer actionPlayer, RoiRecorder roiRecorder, RoiDetector roiDetector, WindowPositionManager windowPosManager, ScrcpyManager scrcpyManager, ScrcpyManager.GardenServer gardenServer)
+        public FrameManager(string imageSavePath, Scripts scripts, Logbook log, LuaBot bot, MouseEventRecorder mouseRecorder, ActionPlayer actionPlayer, RoiStore roiStore, RoiRecorder roiRecorder, RoiDetector roiDetector, WindowPositionManager windowPosManager, ScrcpyManager scrcpyManager, ScrcpyManager.GardenServer gardenServer)
         {
             _imageSavePath    = imageSavePath;
             _scripts          = scripts;
@@ -84,6 +85,7 @@ namespace Garden
             _mouseRecorder    = mouseRecorder;
             _actionPlayer     = actionPlayer;
             _roiRecorder      = roiRecorder;
+            _roiStore         = roiStore;
             _roiDetector      = roiDetector;
             _windowPosManager = windowPosManager;
             _scrcpy           = scrcpyManager;
@@ -300,7 +302,7 @@ namespace Garden
                 }
                 double t = Math.Max(Math.Min(worst * 3, 0.05), RoiDetector.TemplateThreshold);
                 Console.WriteLine($"roi tune: sampled {scores.Count} frames, score {scores.Min():F4}-{worst:F4}");
-                _roiRecorder.SetThreshold(name, t, script);
+                _roiStore.SetThreshold(script, name, t);
             });
         }
 
@@ -355,7 +357,7 @@ namespace Garden
             Cv2.WaitKey(1);
             _windowPosManager.PositionAndAdvance(Win32Api.FindWindow(null, "Captured Frame"));
 
-            var commandHandler = new CommandHandler(_imageSavePath, _scripts, _mouseRecorder, _actionPlayer, actionQueue, _roiRecorder, this);
+            var commandHandler = new CommandHandler(_imageSavePath, _scripts, _mouseRecorder, _actionPlayer, actionQueue, _roiStore, _roiRecorder, this);
 
             Task botTask = Task.Run(() => _bot.Run(token));
             Task controlTask = Task.Run(() => ControlLoop(token));

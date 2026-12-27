@@ -72,6 +72,9 @@ namespace Garden
 
             // Start a command listener
             ConcurrentQueue<string> commandQueue = new ConcurrentQueue<string>();
+            // the same commands, from another program on this computer
+            using ConsolePipe consolePipe = new(ConsolePipe.Name, commandQueue.Enqueue);
+            consolePipe.Open();
             ConcurrentQueue<ActionPlayer.MouseEvent> actionQueue = new ConcurrentQueue<ActionPlayer.MouseEvent>();
             Task.Run(() =>
             {
@@ -87,11 +90,12 @@ namespace Garden
 
             MouseEventRecorder mouseRecorder = new(scripts);
             ActionPlayer actionPlayer = new(scripts, actionQueue);
-            RoiRecorder roiRecorder = new(scripts);
+            RoiStore roiStore = new(scripts);
+            RoiRecorder roiRecorder = new(scripts, roiStore);
             RoiDetector roiDetector = new(scripts, log, imageSavePath, configManager.OcrLang);
 
             LuaBot bot = new(scripts, log, roiDetector, actionPlayer);
-            FrameManager ssManager = new(imageSavePath, scripts, log, bot, mouseRecorder, actionPlayer, roiRecorder, roiDetector, windowPosManager, scrcpyManager, gardenServer);
+            FrameManager ssManager = new(imageSavePath, scripts, log, bot, mouseRecorder, actionPlayer, roiStore, roiRecorder, roiDetector, windowPosManager, scrcpyManager, gardenServer);
 
             // Same as typing `bot start`: the flag is read by the bot loop, which
             // ProcessFrames only launches once the capture is live -- so arming it

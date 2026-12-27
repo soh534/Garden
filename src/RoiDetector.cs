@@ -1,39 +1,13 @@
 using NLog;
 using OpenCvSharp;
 using System.Diagnostics;
-using System.Text.Json;
+using RoiData = Garden.RoiStore.RoiData;
 
 namespace Garden
 {
     public class RoiDetector : IDisposable
     {
         private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
-
-        public class RoiData
-        {
-            public int x { get; set; }
-            public int y { get; set; }
-            public int width { get; set; }
-            public int height { get; set; }
-            public int? clickOffsetX { get; set; }
-            public int? clickOffsetY { get; set; }
-            public List<ReadArea> readAreas { get; set; } = new();
-            public bool fixedLocation { get; set; } = false;
-            // per-ROI override for animated/decorated icons whose present-score
-            // wobbles above the global threshold (one measured icon: present =
-            // 0.0007-0.0103, absent >= 0.20). null = global TemplateThreshold.
-            public double? threshold { get; set; }
-
-            public class ReadArea
-            {
-                public string name { get; set; } = "";
-                public int x { get; set; }
-                public int y { get; set; }
-                public int width { get; set; }
-                public int height { get; set; }
-                public string? lang { get; set; }   // OCR language for this area; null = engine default
-            }
-        }
 
         // one place a template matched, with its read areas OCR'd at THAT place
         public record RoiMatch(int X, int Y, double Score, int ClickX, int ClickY, Dictionary<string, string> Readings);
@@ -83,7 +57,7 @@ namespace Garden
             public bool Loaded;              // a load has succeeded at least once
             public string? Problem;          // why there is nothing to look with: the first load failed
             public FileSystemWatcher? Watcher;
-            public DateTime LastWatcherEvent = DateTime.MinValue;
+            public bool ReloadComing;        // the file changed and has not been read again yet
         }
 
         private readonly Scripts _scripts;
@@ -488,7 +462,7 @@ namespace Garden
         private void Watch(string script, RoiSet set)
         {
             Directory.CreateDirectory(set.Dir);
-            set.Watcher = new FileSystemWatcher(set.Dir, "roi_metadata.json")
+            set.Watcher = new FileSystemWatcher(set.Dir, RoiStore.FileName)
             {
                 NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName
             };
@@ -507,13 +481,17 @@ namespace Garden
         {
             try
             {
+                // One write raises several events, and a reload that has not read
+                // the file yet covers them all. No change is dropped: from the moment
+                // the reload is let go to read, the next event starts another.
                 lock (set)
                 {
-                    if ((DateTime.UtcNow - set.LastWatcherEvent).TotalMilliseconds < 500) { return; }
-                    set.LastWatcherEvent = DateTime.UtcNow;
+                    if (set.ReloadComing) { return; }
+                    set.ReloadComing = true;
                 }
                 Console.WriteLine($"[RoiDetector] {script}/rois/roi_metadata.json changed, reloading...");
                 Thread.Sleep(100);
+                lock (set) { set.ReloadComing = false; }
                 string? problem = Reload(script);
                 if (problem == null)
                 {
@@ -539,15 +517,12 @@ namespace Garden
         // Caller holds _roiMatsLock.
         private string? Load(string script, RoiSet set)
         {
-            string path = Path.Combine(set.Dir, "roi_metadata.json");
+            string path = Path.Combine(set.Dir, RoiStore.FileName);
             var data = new Dictionary<string, RoiData>();
             var mats = new Dictionary<string, Mat>();
             try
             {
-                if (File.Exists(path))
-                {
-                    data = JsonSerializer.Deserialize<Dictionary<string, RoiData>>(File.ReadAllText(path)) ?? new();
-                }
+                data = RoiStore.Read(path);
                 foreach (string name in data.Keys.ToList())
                 {
                     string png = Path.Combine(set.Dir, $"{name}.png");

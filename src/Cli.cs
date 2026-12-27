@@ -1,4 +1,6 @@
 using OpenCvSharp;
+using System.IO.Pipes;
+using System.Text;
 
 namespace Garden
 {
@@ -8,8 +10,60 @@ namespace Garden
     //   Garden.exe --ocr-read <png|dir> [lang]     OCR each crop (OcrReader.Read)
     //   Garden.exe --find-all <script> <roi> <png|dir>   every match of one of a script's ROIs
     //                                              on each frame, with its read areas (FindAllRoi)
+    //
+    // And one that talks to the engine that is running, through its console pipe:
+    //   Garden.exe --say "<command>" [seconds]     send one command line, and print what the
+    //                                              engine's console says for [seconds] (default 1)
     internal static class Cli
     {
+        public const string Usage =
+            "Garden.exe                                   run the engine\n" +
+            "Garden.exe --say \"<command>\" [seconds]       send one command to the running engine and print what its console says\n" +
+            "Garden.exe --ocr-read <png|dir> [lang]       OCR saved crops\n" +
+            "Garden.exe --find-all <script> <roi> <png|dir>   every match of one image on saved frames";
+
+        // 0 when the line reached an engine
+        public static int Say(string pipeName, string line, double seconds)
+        {
+            Console.OutputEncoding = Encoding.UTF8;
+            using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            try
+            {
+                pipe.Connect(2000);
+            }
+            catch (Exception ex) when (ex is TimeoutException or IOException or UnauthorizedAccessException)
+            {
+                Console.WriteLine("no engine is listening");
+                return 1;
+            }
+            if (line.Trim().Length > 0)
+            {
+                byte[] sent = Encoding.UTF8.GetBytes(line.Replace("\r", " ").Replace("\n", " ") + "\n");
+                pipe.Write(sent, 0, sent.Length);
+                pipe.Flush();
+            }
+            using var until = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
+            var decoder = Encoding.UTF8.GetDecoder();
+            var bytes = new byte[4096];
+            var chars = new char[4096];
+            try
+            {
+                while (true)
+                {
+                    int read = pipe.ReadAsync(bytes, until.Token).AsTask().GetAwaiter().GetResult();
+                    if (read == 0)
+                    {
+                        break;
+                    }
+                    Console.Write(chars, 0, decoder.GetChars(bytes, 0, read, chars, 0));
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (IOException) { }
+            Console.Out.Flush();
+            return 0;
+        }
+
         private static string TempDir()
         {
             string dir = Path.Combine(Path.GetTempPath(), "garden_cli");

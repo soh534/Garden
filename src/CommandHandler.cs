@@ -18,11 +18,13 @@ namespace Garden
         private readonly MouseEventRecorder _mouseRecorder;
         private readonly ActionPlayer _actionPlayer;
         private readonly ConcurrentQueue<ActionPlayer.MouseEvent> _actionQueue;
+        private readonly RoiStore _roiStore;
         private readonly RoiRecorder _roiRecorder;
         private readonly FrameManager _frameManager;
 
-        public CommandHandler(string imageSavePath, Scripts scripts, MouseEventRecorder mouseRecorder, ActionPlayer actionPlayer, ConcurrentQueue<ActionPlayer.MouseEvent> actionQueue, RoiRecorder roiRecorder, FrameManager frameManager)
+        public CommandHandler(string imageSavePath, Scripts scripts, MouseEventRecorder mouseRecorder, ActionPlayer actionPlayer, ConcurrentQueue<ActionPlayer.MouseEvent> actionQueue, RoiStore roiStore, RoiRecorder roiRecorder, FrameManager frameManager)
         {
+            _roiStore = roiStore;
             _imageSavePath = imageSavePath;
             _scripts = scripts;
             _mouseRecorder = mouseRecorder;
@@ -87,45 +89,73 @@ namespace Garden
                     }
                     return true;
 
+                // A place on the phone's screen -- a box, a point -- is drawn with
+                // the mouse when the command leaves it out, and taken as typed, in
+                // the phone's own pixels, when the command gives it.
                 case "roi":
                     switch (verb)
                     {
                         case "record":
-                            bool isFixed = parts.Length > 2 && parts[2].ToLowerInvariant() == "fixed";
-                            string roiName = isFixed
-                                ? (parts.Length > 3 ? string.Join(' ', parts.Skip(3)).Trim() : "")
-                                : (parts.Length > 2 ? string.Join(' ', parts.Skip(2)).Trim() : "");
-                            if (string.IsNullOrEmpty(roiName)) { Console.WriteLine("Usage: roi record <name>  |  roi record fixed <name>"); break; }
-                            _roiRecorder.StartRecording(roiName, isFixed);
+                        {
+                            const string usage = "Usage: roi record [fixed] <name>  (then drag)  |  roi record [fixed] <name> <x> <y> <w> <h> [from <picture>]";
+                            var rest = parts.Skip(2).ToList();
+                            bool isFixed = rest.Count > 0 && rest[0].ToLowerInvariant() == "fixed";
+                            if (isFixed) { rest.RemoveAt(0); }
+                            if (rest.Count == 1) { _roiRecorder.StartRecording(rest[0], isFixed); }
+                            else if (rest.Count >= 5 && Numbers(rest, 1, 4, out int[] box))
+                            {
+                                if (!Working(out string script)) { break; }
+                                string name = rest[0];
+                                WithPicture(rest.Skip(5).ToList(), frame, usage, picture =>
+                                    _roiStore.Add(script, name, picture, new Rect(box[0], box[1], box[2], box[3]), isFixed, null, Array.Empty<(string, Rect)>()));
+                            }
+                            else { Console.WriteLine(usage); }
                             break;
+                        }
                         case "stop":
                             _roiRecorder.StopRecording();
                             break;
                         case "remove":
-                            HandleRemoveRoiCommand(command);
+                            if (parts.Length != 3) { Console.WriteLine("Usage: roi remove <name>"); break; }
+                            if (Working(out string removeIn)) { _roiStore.Remove(removeIn, parts[2]); }
                             break;
                         case "list":
-                            _roiRecorder.ListRois();
+                            if (Working(out string listIn)) { _roiStore.List(listIn); }
                             break;
                         case "rename":
-                            HandleRenameRoiCommand(command);
+                            if (parts.Length != 4) { Console.WriteLine("Usage: roi rename <old> <new>"); break; }
+                            if (Working(out string renameIn)) { _roiStore.Rename(renameIn, parts[2], parts[3]); }
                             break;
                         case "fixed":
-                            if (parts.Length < 3) { Console.WriteLine("Usage: roi fixed <name>"); break; }
-                            _roiRecorder.ToggleFixed(parts[2]);
+                            if (parts.Length != 3) { Console.WriteLine("Usage: roi fixed <name>"); break; }
+                            if (Working(out string fixedIn)) { _roiStore.ToggleFixed(fixedIn, parts[2]); }
                             break;
                         case "clickpoint":
-                            if (parts.Length < 3) { Console.WriteLine("Usage: roi clickpoint <name>"); break; }
-                            _roiRecorder.EditClickPoint(parts[2]);
+                            if (parts.Length == 3) { _roiRecorder.EditClickPoint(parts[2]); }
+                            else if (parts.Length == 5 && Numbers(parts, 3, 2, out int[] at))
+                            {
+                                if (Working(out string clickIn)) { _roiStore.SetClickPoint(clickIn, parts[2], new Point(at[0], at[1])); }
+                            }
+                            else { Console.WriteLine("Usage: roi clickpoint <name>  (then click)  |  roi clickpoint <name> <x> <y>"); }
                             break;
                         case "box":
-                            if (parts.Length < 3) { Console.WriteLine("Usage: roi box <name>"); break; }
-                            _roiRecorder.EditBox(parts[2]);
+                        {
+                            const string usage = "Usage: roi box <name>  (then drag)  |  roi box <name> <x> <y> <w> <h> [from <picture>]";
+                            if (parts.Length == 3) { _roiRecorder.EditBox(parts[2]); }
+                            else if (parts.Length >= 7 && Numbers(parts, 3, 4, out int[] box))
+                            {
+                                if (!Working(out string script)) { break; }
+                                string name = parts[2];
+                                WithPicture(parts.Skip(7).ToList(), frame, usage, picture =>
+                                    _roiStore.SetBox(script, name, picture, new Rect(box[0], box[1], box[2], box[3])));
+                            }
+                            else { Console.WriteLine(usage); }
                             break;
+                        }
                         case "threshold":
-                            if (parts.Length < 4) { Console.WriteLine("Usage: roi threshold <name> <value|off>"); break; }
-                            if (parts[3].ToLowerInvariant() == "off") { _roiRecorder.SetThreshold(parts[2], null); }
-                            else if (double.TryParse(parts[3], out double tv) && tv > 0) { _roiRecorder.SetThreshold(parts[2], tv); }
+                            if (parts.Length != 4 || !Working(out string thresholdIn)) { Console.WriteLine("Usage: roi threshold <name> <value|off>"); break; }
+                            if (parts[3].ToLowerInvariant() == "off") { _roiStore.SetThreshold(thresholdIn, parts[2], null); }
+                            else if (double.TryParse(parts[3], out double tv) && tv > 0) { _roiStore.SetThreshold(thresholdIn, parts[2], tv); }
                             else { Console.WriteLine("Usage: roi threshold <name> <value|off>"); }
                             break;
                         case "tune":
@@ -133,11 +163,21 @@ namespace Garden
                             _frameManager.TuneRoi(parts[2]);
                             break;
                         case "readarea":
-                            if (parts.Length < 4) { Console.WriteLine("Usage: roi readarea <name> add | roi readarea <name> remove <area>"); break; }
-                            if (parts[3].ToLowerInvariant() == "add") { _roiRecorder.AddReadArea(parts[2]); }
-                            else if (parts[3].ToLowerInvariant() == "remove" && parts.Length >= 5) { _roiRecorder.RemoveReadArea(parts[2], parts[4]); }
-                            else { Console.WriteLine("Usage: roi readarea <name> add | roi readarea <name> remove <area>"); }
+                        {
+                            const string usage = "Usage: roi readarea <name> add  (then drag)  |  roi readarea <name> add <area> <x> <y> <w> <h>  |  roi readarea <name> remove <area>";
+                            string what = parts.Length > 3 ? parts[3].ToLowerInvariant() : "";
+                            if (what == "add" && parts.Length == 4) { _roiRecorder.AddReadArea(parts[2]); }
+                            else if (what == "add" && parts.Length == 9 && Numbers(parts, 5, 4, out int[] box))
+                            {
+                                if (Working(out string areaIn)) { _roiStore.AddReadArea(areaIn, parts[2], parts[4], new Rect(box[0], box[1], box[2], box[3])); }
+                            }
+                            else if (what == "remove" && parts.Length == 5)
+                            {
+                                if (Working(out string areaIn)) { _roiStore.RemoveReadArea(areaIn, parts[2], parts[4]); }
+                            }
+                            else { Console.WriteLine(usage); }
                             break;
+                        }
                     }
                     return true;
 
@@ -230,6 +270,77 @@ namespace Garden
             return true;
         }
 
+        // `count` whole numbers typed at `at`; false when any of them is not one
+        private static bool Numbers(IReadOnlyList<string> words, int at, int count, out int[] numbers)
+        {
+            numbers = new int[count];
+            if (words.Count < at + count)
+            {
+                return false;
+            }
+            for (int i = 0; i < count; i++)
+            {
+                if (!int.TryParse(words[at + i], out numbers[i]))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // The picture a typed box is cut from: the phone's screen as it is now,
+        // or the one named after `from` -- a picture file, or one frame of a
+        // recording (`from <file> frame <n>`); a name that is not a full path is
+        // looked for in the engine's own images folder, where `image save` and
+        // the video ring put theirs. A named picture is read off this thread,
+        // so `then` may run after the command has returned; it is given a
+        // picture of the phone's own size or not run at all.
+        private void WithPicture(List<string> from, Mat now, string usage, Action<Mat> then)
+        {
+            if (from.Count == 0)
+            {
+                then(now);
+                return;
+            }
+            int? frameNumber = null;
+            if (from.Count >= 4 && from[^2].ToLowerInvariant() == "frame" && int.TryParse(from[^1], out int n) && n >= 0)
+            {
+                frameNumber = n;
+                from = from.Take(from.Count - 2).ToList();
+            }
+            if (from.Count < 2 || from[0].ToLowerInvariant() != "from")
+            {
+                Console.WriteLine(usage);
+                Console.WriteLine("       <picture> is a picture file, or: <recording> frame <n>");
+                return;
+            }
+            string path = Path.Combine(_imageSavePath, string.Join(' ', from.Skip(1)));
+            int width = now.Width, height = now.Height;
+            Task.Run(() =>
+            {
+                try
+                {
+                    using Mat? picture = Picture.Load(path, frameNumber, out string problem);
+                    if (picture == null)
+                    {
+                        Console.WriteLine(problem);
+                    }
+                    else if (picture.Width != width || picture.Height != height)
+                    {
+                        Console.WriteLine($"{path} is {picture.Width}x{picture.Height}; the phone's screen is {width}x{height}");
+                    }
+                    else
+                    {
+                        then(picture);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"{path}: {ex.Message}");
+                }
+            });
+        }
+
         public static void ShowHelp()
         {
             Console.WriteLine("\nAvailable commands (roi, action and lua apply to the working script):");
@@ -243,6 +354,11 @@ namespace Garden
             Console.WriteLine("  action remove <name>        - Remove an action");
             Console.WriteLine("  roi record <name>           - Record an ROI and save it as <name>");
             Console.WriteLine("  roi record fixed <name>     - Record a fixed-location ROI (checked in place, no search)");
+            Console.WriteLine("  roi record|box|clickpoint|readarea ... <numbers>");
+            Console.WriteLine("                              - The same without the mouse: give the place in phone pixels");
+            Console.WriteLine("                                (box: <x> <y> <w> <h>, point: <x> <y>). A box may end with");
+            Console.WriteLine("                                'from <picture.png>' or 'from <recording> frame <n>' to cut");
+            Console.WriteLine("                                from that picture instead of the screen as it is now");
             Console.WriteLine("  script                      - List the scripts; * marks the working one");
             Console.WriteLine("  script use <name>           - Choose the working script");
             Console.WriteLine("  script new <name>           - Make a script: a folder with a starter file");
@@ -327,31 +443,5 @@ namespace Garden
             }
         }
 
-        private void HandleRenameRoiCommand(string command)
-        {
-            var parts = command.Split(' ', 4, StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length == 4)
-            {
-                _roiRecorder.RenameRoi(parts[2].Trim(), parts[3].Trim());
-            }
-            else
-            {
-                Logger.Info("Usage: roi rename <old_name> <new_name>");
-            }
-        }
-
-        private void HandleRemoveRoiCommand(string command)
-        {
-            var parts = command.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length == 3)
-            {
-                string roiName = parts[2].Trim();
-                _roiRecorder.RemoveRoi(roiName);
-            }
-            else
-            {
-                Logger.Info("Usage: roi remove <roi_name>");
-            }
-        }
     }
 }

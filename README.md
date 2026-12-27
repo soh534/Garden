@@ -187,6 +187,42 @@ name.
 | `help` | Show command help |
 | `quit` | Exit |
 
+### Without the mouse
+
+Every `roi` command that waits for a drag or a click also takes the place as
+numbers, in the phone's own pixels. Leave the numbers out and it waits for the
+mouse; give them and it acts at once.
+
+| With the mouse | With numbers |
+|----------------|--------------|
+| `roi record [fixed] <name>` | `roi record [fixed] <name> <x> <y> <w> <h>` |
+| `roi box <name>` | `roi box <name> <x> <y> <w> <h>` |
+| `roi clickpoint <name>` | `roi clickpoint <name> <x> <y>` |
+| `roi readarea <name> add` | `roi readarea <name> add <area> <x> <y> <w> <h>` |
+
+A box is cut from the screen as it is now. End the command with
+`from <picture.png>` or `from <recording> frame <n>` to cut it from a saved
+picture, or from one frame of a recording, instead: for example a segment of
+the video ring, which holds the phone's screen exactly as the engine saw it. A
+name that is not a full path is looked for in `GARDEN_DATA/images`, where
+`image save` and the video ring put theirs.
+
+### From another program
+
+The console can also be reached through a named pipe on the same computer,
+open only to the user who runs the engine. A line sent in is a command exactly
+as if it had been typed, and is shown on the console; everything the engine
+prints goes out to whoever is connected.
+
+```
+Garden.exe --say "roi list"
+Garden.exe --say "roi tune some_button" 5
+```
+
+`--say` sends one line to the running engine and prints what its console says
+for the next second, or for the number of seconds given. It never starts an
+engine.
+
 ## Scripting
 
 A script does not run a loop of its own. It **issues tasks** — pieces of phone
