@@ -88,14 +88,14 @@ namespace Garden
                 }
             });
 
-            MouseEventRecorder mouseRecorder = new(scripts);
+            ActionRecorder actionRecorder = new(scripts, scrcpyManager.Mirror);
             ActionPlayer actionPlayer = new(scripts, actionQueue);
             RoiStore roiStore = new(scripts);
             RoiRecorder roiRecorder = new(scripts, roiStore);
             RoiDetector roiDetector = new(scripts, log, imageSavePath, configManager.OcrLang);
 
             LuaBot bot = new(scripts, log, roiDetector, actionPlayer);
-            FrameManager ssManager = new(imageSavePath, scripts, log, bot, mouseRecorder, actionPlayer, roiStore, roiRecorder, roiDetector, windowPosManager, scrcpyManager, gardenServer);
+            FrameManager ssManager = new(imageSavePath, scripts, log, bot, actionRecorder, actionPlayer, roiStore, roiRecorder, roiDetector, windowPosManager, scrcpyManager, gardenServer);
 
             // Same as typing `bot start`: the flag is read by the bot loop, which
             // ProcessFrames only launches once the capture is live -- so arming it
@@ -131,7 +131,6 @@ namespace Garden
 
             cts.Cancel();
             processingTask.Wait();
-            mouseRecorder.Dispose();
             roiRecorder.Dispose();
             roiDetector.Dispose();
             bot.Dispose();

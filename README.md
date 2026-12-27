@@ -168,8 +168,8 @@ name.
 | `roi readarea <name> add` | Add an OCR read-area (drag, then name it) |
 | `roi readarea <name> remove <area>` | Remove a read-area |
 | `ocr read <png\|dir> [lang]` | Run the live OCR pipeline on saved crops — verify a read-area offline against known values |
-| `action record <name>` | Record a touch action (linear clicks) |
-| `action record path <name>` | Record a touch action (freehand path — required for swipes/gestures) |
+| `action record <name>` | Record a touch action: do it on the mirror window (linear clicks) |
+| `action record path <name>` | The same, keeping the path of each drag (freehand path — required for swipes/gestures) |
 | `action reset` | Clear the current recording buffer |
 | `action stop` | Stop recording and save |
 | `action replay <name>` | Replay a saved action |
@@ -482,6 +482,33 @@ copies the newest segments into `saved/<time>_<tag>/` and remuxes them to
 disables the ring, never the stream. This is the ground truth for anything the
 recorder can't settle: what a screen actually showed when a read went wrong.
 
+Every input sent to the phone is kept with the pictures. Beside a segment sits
+`<segment>.inputs`, one JSON line per input sent while that segment was the
+open one:
+
+```json
+{"time":"03-14 09:26:53.589","frame":212,"who":"mirror","what":"down","x":540,"y":1210}
+```
+
+- `who`: `bot` for the engine's own inputs, `mirror` for a person's on the
+  mirror window.
+- `what`: `down` / `move` / `up` for a touch, `scroll` (with `h` and `v`),
+  `key down` / `key up` with the key's `name` (`home`, `back`, ...), `typed`
+  for a character, `other` with the mirror's word for it.
+- `x`, `y`: phone pixels.
+- `frame`: the index, in that segment, of the picture that was the newest when
+  the input was sent.
+
+Which character was typed is never kept, only that one was. The engine's
+inputs are recorded where it sends them. A person's come from the mirror's own
+report of what it sent (it runs with `--verbosity=verbose` for this), so
+nothing listens to the mouse or the keyboard of the computer. The file is made
+at a segment's first input, and is copied and deleted with its segment.
+
+So going through an app by hand on the mirror window leaves, with no command,
+the video and where each press landed; `roi record <name> <x> <y> <w> <h> from
+video_ring/<segment> frame <n>` then cuts an image around one.
+
 ## Capture resilience
 
 The capture session rebuilds itself when the video stream ends or stalls
@@ -510,6 +537,11 @@ own detection does not depend on it.
   are the same two without a recording. All go directly through the scrcpy
   control socket. Gestures (swipes, holds) must be recorded with `action record path` —
   linear recordings carry no movement events and won't register as gestures.
+- **One report of what a person did** — a recorded action is made from the
+  mirror's own report of the inputs it sent, the report the video ring keeps,
+  so the two cannot disagree. The mouse of the computer is listened to only
+  while an ROI is being recorded, and only on the capture window, which has no
+  other way to say where it was clicked.
 - **Single-threaded ffmpeg decode (`-threads 1`)** — frame-threading buffers
   frames and adds latency proportional to thread count; single-threaded decode
   emits each frame immediately, keeping detection in lock-step with the phone.

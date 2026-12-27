@@ -15,19 +15,19 @@ namespace Garden
         private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
         private readonly string _imageSavePath;
         private readonly Scripts _scripts;
-        private readonly MouseEventRecorder _mouseRecorder;
+        private readonly ActionRecorder _actionRecorder;
         private readonly ActionPlayer _actionPlayer;
         private readonly ConcurrentQueue<ActionPlayer.MouseEvent> _actionQueue;
         private readonly RoiStore _roiStore;
         private readonly RoiRecorder _roiRecorder;
         private readonly FrameManager _frameManager;
 
-        public CommandHandler(string imageSavePath, Scripts scripts, MouseEventRecorder mouseRecorder, ActionPlayer actionPlayer, ConcurrentQueue<ActionPlayer.MouseEvent> actionQueue, RoiStore roiStore, RoiRecorder roiRecorder, FrameManager frameManager)
+        public CommandHandler(string imageSavePath, Scripts scripts, ActionRecorder actionRecorder, ActionPlayer actionPlayer, ConcurrentQueue<ActionPlayer.MouseEvent> actionQueue, RoiStore roiStore, RoiRecorder roiRecorder, FrameManager frameManager)
         {
             _roiStore = roiStore;
             _imageSavePath = imageSavePath;
             _scripts = scripts;
-            _mouseRecorder = mouseRecorder;
+            _actionRecorder = actionRecorder;
             _actionPlayer = actionPlayer;
             _actionQueue = actionQueue;
             _roiRecorder = roiRecorder;
@@ -69,13 +69,13 @@ namespace Garden
                                 ? (parts.Length > 3 ? string.Join(' ', parts.Skip(3)).Trim() : null)
                                 : (parts.Length > 2 ? string.Join(' ', parts.Skip(2)).Trim() : null);
                             if (recName == null) { Console.WriteLine("Usage: action record <name>  |  action record path <name>"); break; }
-                            _mouseRecorder.StartRecording(isPath, recName);
+                            _actionRecorder.StartRecording(isPath, recName);
                             break;
                         case "reset":
-                            _mouseRecorder.ResetRecording();
+                            _actionRecorder.ResetRecording();
                             break;
                         case "stop":
-                            _mouseRecorder.StopRecording();
+                            _actionRecorder.StopRecording();
                             break;
                         case "replay":
                             HandleRunActionCommand(command);
@@ -345,8 +345,8 @@ namespace Garden
         {
             Console.WriteLine("\nAvailable commands (roi, action and lua apply to the working script):");
             Console.WriteLine("  image save <filename.png>   - Save screenshot");
-            Console.WriteLine("  action record <name>        - Start recording mouse clicks (linear)");
-            Console.WriteLine("  action record path <name>   - Start recording mouse path");
+            Console.WriteLine("  action record <name>        - Start recording what you do on the mirror window (presses and releases)");
+            Console.WriteLine("  action record path <name>   - The same, keeping the path of each drag");
             Console.WriteLine("  action reset                - Clear recorded events (stay recording)");
             Console.WriteLine("  action stop                 - Stop recording and save");
             Console.WriteLine("  action replay <name>        - Replay an action");

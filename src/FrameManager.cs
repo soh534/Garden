@@ -16,7 +16,7 @@ namespace Garden
     {
         private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
         private readonly LuaBot _bot;
-        private readonly MouseEventRecorder _mouseRecorder;
+        private readonly ActionRecorder _actionRecorder;
         private readonly ActionPlayer _actionPlayer;
         private readonly RoiRecorder _roiRecorder;
         private readonly RoiStore _roiStore;
@@ -76,13 +76,13 @@ namespace Garden
         public bool ScanEnabled => _roiDetector.ScanEnabled;
         public void OcrRead(string path, string? lang) => _roiDetector.OcrRead(path, lang);
 
-        public FrameManager(string imageSavePath, Scripts scripts, Logbook log, LuaBot bot, MouseEventRecorder mouseRecorder, ActionPlayer actionPlayer, RoiStore roiStore, RoiRecorder roiRecorder, RoiDetector roiDetector, WindowPositionManager windowPosManager, ScrcpyManager scrcpyManager, ScrcpyManager.GardenServer gardenServer)
+        public FrameManager(string imageSavePath, Scripts scripts, Logbook log, LuaBot bot, ActionRecorder actionRecorder, ActionPlayer actionPlayer, RoiStore roiStore, RoiRecorder roiRecorder, RoiDetector roiDetector, WindowPositionManager windowPosManager, ScrcpyManager scrcpyManager, ScrcpyManager.GardenServer gardenServer)
         {
             _imageSavePath    = imageSavePath;
             _scripts          = scripts;
             _log              = log;
             _bot              = bot;
-            _mouseRecorder    = mouseRecorder;
+            _actionRecorder   = actionRecorder;
             _actionPlayer     = actionPlayer;
             _roiRecorder      = roiRecorder;
             _roiStore         = roiStore;
@@ -94,6 +94,9 @@ namespace Garden
             _phoneWidth       = gardenServer.PhoneWidth;
             _phoneHeight      = gardenServer.PhoneHeight;
             _videoRing        = new VideoRing(imageSavePath);
+            // every input to the phone goes beside the pictures: the engine's own, and a person's on the mirror
+            InputManager.Sent    += _videoRing.Input;
+            _scrcpy.Mirror.Input += _videoRing.Input;
             _timing           = new CaptureTiming(imageSavePath, log.Noticed);
             bot.PreserveVideo = tag => _videoRing.Preserve(tag);
         }
@@ -357,7 +360,7 @@ namespace Garden
             Cv2.WaitKey(1);
             _windowPosManager.PositionAndAdvance(Win32Api.FindWindow(null, "Captured Frame"));
 
-            var commandHandler = new CommandHandler(_imageSavePath, _scripts, _mouseRecorder, _actionPlayer, actionQueue, _roiStore, _roiRecorder, this);
+            var commandHandler = new CommandHandler(_imageSavePath, _scripts, _actionRecorder, _actionPlayer, actionQueue, _roiStore, _roiRecorder, this);
 
             Task botTask = Task.Run(() => _bot.Run(token));
             Task controlTask = Task.Run(() => ControlLoop(token));

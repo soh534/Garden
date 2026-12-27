@@ -26,6 +26,17 @@ namespace Garden
             // screen a rebuild came back to.
         }
 
+        // every input the engine has sent to the phone, as it is sent
+        internal static event Action<PhoneInput>? Sent;
+
+        private static void Tell(PhoneInput? input)
+        {
+            if (input != null)
+            {
+                Sent?.Invoke(input);
+            }
+        }
+
         public static int PhoneWidth  => _phoneWidth;
         public static int PhoneHeight => _phoneHeight;
 
@@ -75,6 +86,8 @@ namespace Garden
             WriteUInt32BE(buf, 28, 0); // buttons
             if (!TryWrite(buf, 32)) { return; }
             InputWatch.Sent(System.Diagnostics.Stopwatch.GetTimestamp());
+            string what = action switch { TOUCH_DOWN => PhoneInput.Down, TOUCH_UP => PhoneInput.Up, _ => PhoneInput.Move };
+            Tell(new PhoneInput(PhoneInput.Bot, what, x, y));
         }
 
         private static void WriteUInt64BE(byte[] b, int o, ulong v) { WriteUInt32BE(b, o, (uint)(v >> 32)); WriteUInt32BE(b, o + 4, (uint)v); }
@@ -102,8 +115,10 @@ namespace Garden
             // WriteUInt32BE(buf, 10, 0); // metaState — already 0
             buf[1] = 0; // key down
             if (!TryWrite(buf, 14)) { return; }
+            Tell(PhoneInput.Key(PhoneInput.Bot, keycode, true));
             buf[1] = 1; // key up
             if (!TryWrite(buf, 14)) { return; }
+            Tell(PhoneInput.Key(PhoneInput.Bot, keycode, false));
             InputWatch.Sent(System.Diagnostics.Stopwatch.GetTimestamp());
         }
 

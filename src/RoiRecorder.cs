@@ -38,7 +38,7 @@ namespace Garden
         public bool IsPrompting => _isPrompting;
         public void FeedInput(string input) => _promptInput.Add(input);
 
-        public RoiRecorder(Scripts scripts, RoiStore store) : base(WindowType.CapturedFrame)
+        public RoiRecorder(Scripts scripts, RoiStore store)
         {
             _scripts = scripts;
             _store = store;
@@ -175,7 +175,7 @@ namespace Garden
 
         private static Point OnPhone(int windowX, int windowY)
         {
-            IntPtr hWnd = WindowManager.Instance.GetWindowHandle(WindowType.CapturedFrame);
+            IntPtr hWnd = WindowManager.Instance.GetCaptureWindowHandle();
             Win32Api.GetClientRect(hWnd, out Win32Api.RECT rect);
             var (x, y) = InputManager.DisplayToPhone(windowX, windowY, rect.Right, rect.Bottom);
             return new Point(x, y);

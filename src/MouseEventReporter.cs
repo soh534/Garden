@@ -4,14 +4,17 @@ using NLog;
 
 namespace Garden
 {
+    // The mouse on the capture window, and on no other: a hook on the
+    // computer's mouse that is in place only between StartReporting and
+    // StopReporting, and reports only what happens inside that window.
     public class MouseEventReporter
     {
         private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
         public class MouseEvent
         {
             public DateTime Timestamp { get; set; }
-            public int X { get; set; } // Relative to scrcpy window client area
-            public int Y { get; set; } // Relative to scrcpy window client area
+            public int X { get; set; } // Relative to the capture window's client area
+            public int Y { get; set; } // Relative to the capture window's client area
             public bool IsMouseDown { get; set; } // true for down, false for up
             public bool IsMouseMove { get; set; } = false;
             public bool IsRightClick { get; set; } = false;
@@ -24,12 +27,10 @@ namespace Garden
         private Win32Api.LowLevelMouseProc _proc;
         private IntPtr _hookID = IntPtr.Zero;
         private bool _isReporting = false;
-        private readonly WindowType _windowType;
 
-        public MouseEventReporter(WindowType windowType)
+        public MouseEventReporter()
         {
             _proc = HookCallback;
-            _windowType = windowType;
         }
 
         public void StartReporting()
@@ -37,10 +38,10 @@ namespace Garden
             if (!_isReporting)
             {
                 // Check if window exists before starting
-                IntPtr hWnd = WindowManager.Instance.GetWindowHandle(_windowType);
+                IntPtr hWnd = WindowManager.Instance.GetCaptureWindowHandle();
                 if (hWnd == IntPtr.Zero)
                 {
-                    Logger.Error($"Cannot find window for type '{_windowType}'. Recording not started.");
+                    Logger.Error("Cannot find the capture window. Recording not started.");
                     return;
                 }
 
@@ -52,7 +53,7 @@ namespace Garden
                 }
 
                 _isReporting = true;
-                Logger.Info("Mouse recording started (scrcpy window only)...");
+                Logger.Info("Mouse recording started (capture window only)...");
             }
             else
             {
@@ -74,7 +75,7 @@ namespace Garden
             windowX = 0;
             windowY = 0;
 
-            IntPtr hWnd = WindowManager.Instance.GetWindowHandle(_windowType);
+            IntPtr hWnd = WindowManager.Instance.GetCaptureWindowHandle();
             if (hWnd == IntPtr.Zero) { return false; }
 
             Win32Api.GetClientRect(hWnd, out Win32Api.RECT clientRect);

@@ -11,6 +11,9 @@ namespace Garden
         private const int GardenServerScid = 1;
         private const int GardenServerPort = 27184;
 
+        // what a person does on the mirror window, as the mirror reports it
+        public MirrorInputs Mirror { get; } = new();
+
         public record GardenServer(TcpClient VideoClient, TcpClient ControlClient, NetworkStream VideoStream, NetworkStream ControlStream, int PhoneWidth, int PhoneHeight) : IDisposable
         {
             public void Dispose() { VideoClient.Dispose(); ControlClient.Dispose(); }
@@ -125,9 +128,13 @@ namespace Garden
         {
             ProcessStartInfo startInfo = new();
             startInfo.FileName = Executable;
-            startInfo.Arguments = "--no-mouse-hover --stay-awake --power-off-on-close --window-title=Garden"; // no-mouse-hover: hover events would register as taps in some apps
+            // no-mouse-hover: hover events would register as taps in some apps
+            // verbosity=verbose: the mirror prints every input it sends to the phone (see MirrorInputs)
+            startInfo.Arguments = "--no-mouse-hover --stay-awake --power-off-on-close --window-title=Garden --verbosity=verbose";
             startInfo.RedirectStandardOutput = true;
             startInfo.RedirectStandardError = true;
+            startInfo.StandardOutputEncoding = System.Text.Encoding.UTF8;
+            startInfo.StandardErrorEncoding = System.Text.Encoding.UTF8;
             startInfo.UseShellExecute = false;
             startInfo.CreateNoWindow = false;
             try
@@ -138,6 +145,13 @@ namespace Garden
                 {
                     return null;
                 }
+
+                // Everything the mirror prints is read, from its first line to
+                // its last: an output nobody reads fills up and stops the mirror.
+                exeProcess.OutputDataReceived += (_, e) => Mirror.Line(e.Data);
+                exeProcess.ErrorDataReceived  += (_, e) => Mirror.Line(e.Data);
+                exeProcess.BeginOutputReadLine();
+                exeProcess.BeginErrorReadLine();
 
                 // Block until Garden window is created.
                 while (string.IsNullOrEmpty(exeProcess.MainWindowTitle))

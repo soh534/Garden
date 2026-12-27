@@ -2,12 +2,6 @@ using System.Runtime.InteropServices;
 
 namespace Garden
 {
-    public enum WindowType
-    {
-        Garden,
-        CapturedFrame
-    }
-
     public sealed class WindowManager
     {
         private static WindowManager? _instance;
@@ -51,15 +45,9 @@ namespace Garden
             return Win32Api.FindWindow(null, _windowTitle);
         }
 
-        public IntPtr GetWindowHandle(WindowType windowType)
+        public IntPtr GetCaptureWindowHandle()
         {
-            string windowTitle = windowType switch
-            {
-                WindowType.Garden => _windowTitle,
-                WindowType.CapturedFrame => "Captured Frame",
-                _ => _windowTitle
-            };
-            return Win32Api.FindWindow(null, windowTitle);
+            return Win32Api.FindWindow(null, "Captured Frame");
         }
 
         public string GetWindowTitle()

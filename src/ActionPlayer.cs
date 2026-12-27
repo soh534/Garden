@@ -13,7 +13,7 @@ namespace Garden
     {
         private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
 
-        // Reuse MouseEvent structure from MouseEventRecorder
+        // One event of an action, as it is queued and played
         public class MouseEvent
         {
             public DateTime Timestamp { get; set; }

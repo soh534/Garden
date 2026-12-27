@@ -1,13 +1,15 @@
 namespace Garden
 {
+    // What is recorded with the mouse: on the capture window, which is the
+    // engine's own and has no other way to say where it was clicked.
     public abstract class Recorder
     {
         protected readonly MouseEventReporter _mouseReporter;
         protected bool _isRecording = false;
 
-        protected Recorder(WindowType windowType)
+        protected Recorder()
         {
-            _mouseReporter = new MouseEventReporter(windowType);
+            _mouseReporter = new MouseEventReporter();
             _mouseReporter.MouseClickCallback += OnMouseClick;
             _mouseReporter.MouseMoveCallback += OnMouseMove;
         }
