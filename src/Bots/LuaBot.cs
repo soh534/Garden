@@ -97,10 +97,13 @@ namespace Garden.Bots
             }
             lua["stateSave"]     = Phone<LuaTable>("stateSave", t => StateSave(script, t));
             lua["stateLoad"]     = (Func<object?>)(() => StateLoad(script, lua));
-            lua["log"]           = (Action<string>)(msg =>
+            lua["log"]           = (Action<string>)(msg => Said(script, msg));
+            // a word to the person at the computer: shown by Windows under the
+            // script's name, and kept as a line of the script's log
+            lua["notify"]        = Phone<string>("notify", msg =>
             {
-                Console.WriteLine($"{DateTime.Now:MM-dd HH:mm:ss}  [bot] {msg}");
-                _log.Said(script, msg);
+                Said(script, "notify: " + msg);
+                Notifier.Show(script, msg);
             });
             _taskLoop.Bind(lua, script);    // task, lastDone
 
@@ -127,6 +130,13 @@ namespace Garden.Bots
         private Action<A, B> Phone<A, B>(string word, Action<A, B> f) => (a, b) => { NotInTasks(word); f(a, b); };
         private Action<A, B, C> Phone<A, B, C>(string word, Action<A, B, C> f) => (a, b, c) => { NotInTasks(word); f(a, b, c); };
         private Func<A, R> PhoneRead<A, R>(string word, Func<A, R> f) => a => { NotInTasks(word); return f(a); };
+
+        // a script's line: on the console and in that script's log
+        private void Said(string script, string msg)
+        {
+            Console.WriteLine($"{DateTime.Now:MM-dd HH:mm:ss}  [bot] {msg}");
+            _log.Said(script, msg);
+        }
 
         // an engine line: on the console and in the engine's own log
         private void Say(string msg)

@@ -135,6 +135,7 @@ namespace Garden
             roiDetector.Dispose();
             bot.Dispose();
             gardenServer.Dispose();
+            Notifier.Close();
             ScrcpyManager.RemoveAdbForward();
             return;
         }
