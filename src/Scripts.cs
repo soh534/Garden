@@ -134,7 +134,7 @@ namespace Garden
         {
             return string.Join("\n", new[]
             {
-                $"-- {script}: one app's work. See \"Scripting\" in the README.",
+                $"-- {script}: one app's work. See \"Scripting\" in docs/manual.md.",
                 "--",
                 "-- Before each task the phone script opens this app by tapping the image",
                 $"-- called \"{script}\". Record that one in the phone script, with the phone",

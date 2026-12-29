@@ -10,7 +10,7 @@
 --                  `name`; true only when its image was seen and tapped
 --
 -- Record, on the home screen, into this script (`script use phone`; see
--- "Quick start" in the README):
+-- "Quick start" in docs/manual.md):
 --
 --     roi record home        something that is only on the home screen
 --     roi record watch       the icon of the app the script "watch" works in

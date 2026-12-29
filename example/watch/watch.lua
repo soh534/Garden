@@ -5,7 +5,7 @@
 -- up the home screen and opens this script's app by tapping the image called
 -- "watch"; afterwards it goes back to the home screen. Record the one thing
 -- this script names, inside the app and into this script (`script use watch`;
--- see "Quick start" in the README):
+-- see "Quick start" in docs/manual.md):
 --
 --     roi record target      an ROI called "target"
 --
