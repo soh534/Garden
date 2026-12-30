@@ -5,7 +5,8 @@ at the phone's screen and touches it. You show it pictures of what to look for,
 record the touches to make, and write in a small script what to do when. It
 runs on one Windows computer with the phone plugged in by USB. No app is
 installed on the phone, and nothing is asked of the app being worked: Garden
-only sees what the screen shows.
+only sees what the screen shows. It has two ways in: one for a person at the
+mouse, and one for an AI assistant doing the same work for them.
 
 ![A phone's screen on the left: the home screen, a game opening, its menus, then a list with one room in it. On the right the log of the run fills line by line, and at the end a Windows notification says a room can be joined](docs/media/watch.gif)
 
@@ -44,13 +45,9 @@ computer's screen, and a few places on the phone's screen are hidden.
   it, and the video of a task that failed is put aside.
 - **Change it while it runs.** A saved script is picked up between two tasks,
   and a console command runs a line of Lua in the running script.
-- **Set it up from a recording, without the mouse.** Every command that waits
-  for a drag or a click also takes the place as numbers, the console can be
-  reached by another program, an image can be cut from any frame of the kept
-  video, and an action can be made from the taps kept beside it. So going
-  through an app once by hand leaves everything that is needed, and a program
-  or an AI assistant can make the images and actions from it afterwards. The
-  images of the script in the film were made this way.
+- **Hand the setting up to an AI assistant.** Go through an app once by hand
+  and say what you want. The assistant makes the images, the actions and the
+  script from what was kept ("Two ways in", below).
 
 ## A script
 
@@ -105,6 +102,32 @@ that has been seen.
 Loops that could run forever (`while`, `repeat`, `goto`) are refused when a
 script is loaded, because the engine never cuts a task off. Everything a script
 can say is in the [manual](docs/manual.md#scripting).
+
+## Two ways in: a person's and an AI's
+
+More and more, people do not work their software themselves. They tell an AI
+assistant what they want, and the assistant does the work. Software that can
+only be worked by a hand on a mouse is closed to that. Garden is made on the
+view that a program today needs a way in for an AI beside the one for a
+person, and that the two should be one thing underneath, not two.
+
+- **The same commands, in numbers.** Every command that waits for a drag or a
+  click also takes the place as numbers. The mouse only turns a drag or a
+  click into those numbers, so each thing is done in one way only.
+- **A console another program can reach.** `Garden.exe --say "<command>"`
+  sends a line to the running engine and prints what the console says.
+- **Nothing has to be shown twice.** The phone's video is kept all the time,
+  with every tap beside it. What a person did once by hand is there for the
+  assistant to look at: an image can be cut from any frame of it, and an
+  action made from the taps.
+
+So the work divides: a person goes through the app once and says what they
+want; the assistant looks at the video, cuts the images, makes the actions
+and writes the script. The script in the film was made this way, from one
+walk through the game and a conversation.
+
+Where this goes next, and is not built yet: an assistant that works the phone
+itself while it is talked to, looking at the screen and deciding each touch.
 
 ## How it works
 
