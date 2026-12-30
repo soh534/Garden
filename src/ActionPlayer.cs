@@ -50,27 +50,52 @@ namespace Garden
             _actionQueue = actionQueue;
         }
 
-        // Two actions come with the engine and need no recording, so every
-        // script has them and none can record over them:
-        //   tap    a short press at a place
+        // Three actions come with the engine and need no recording, and no
+        // recording can take their names:
+        //   touch  the finger goes down at a place, is at each next place after
+        //          a time, and comes up at the last
+        //   tap    a touch that stays at its place for a short time
         //   back   the BACK key
         // Everything else is a recording in the script's own actions folder.
+        public const string Touch = "touch";
         public const string Tap = "tap";
         public const string Back = "back";
         private const int TapPressMs = 187;
         private const int BackKeyMs = 48;
 
-        public static bool IsBuiltIn(string actionName) => actionName == Tap || actionName == Back;
+        public static bool IsBuiltIn(string actionName) => actionName == Touch || actionName == Tap || actionName == Back;
 
-        private static List<MouseEvent> BuiltIn(string actionName)
+        // The one place numbers become a touch's events: x y, then ms x y for
+        // each further place. Down at the first, a move at each one between,
+        // up at the last.
+        private static List<MouseEvent> TouchEvents(IReadOnlyList<int> numbers)
+        {
+            bool shaped = numbers.Count >= 5 && (numbers.Count - 2) % 3 == 0;
+            for (int i = 2; shaped && i < numbers.Count; i += 3)
+            {
+                shaped = numbers[i] > 0;
+            }
+            if (!shaped)
+            {
+                throw new InvalidOperationException("touch takes its whole path: <x> <y> <ms> <x> <y> [<ms> <x> <y> ...], places in phone pixels with the time from each to the next");
+            }
+            DateTime at = DateTime.UnixEpoch;
+            var events = new List<MouseEvent> { new MouseEvent { Timestamp = at, X = numbers[0], Y = numbers[1], IsMouseDown = true } };
+            for (int i = 2; i < numbers.Count; i += 3)
+            {
+                at = at.AddMilliseconds(numbers[i]);
+                events.Add(new MouseEvent { Timestamp = at, X = numbers[i + 1], Y = numbers[i + 2], IsMouseMove = i + 3 < numbers.Count });
+            }
+            return events;
+        }
+
+        private static List<MouseEvent> BackKey()
         {
             DateTime at = DateTime.UnixEpoch;
-            bool key = actionName == Back;
-            int ms = key ? BackKeyMs : TapPressMs;
             return new List<MouseEvent>
             {
-                new MouseEvent { Timestamp = at, IsMouseDown = true, IsRightClick = key },
-                new MouseEvent { Timestamp = at.AddMilliseconds(ms), IsMouseDown = false, IsRightClick = key },
+                new MouseEvent { Timestamp = at, IsMouseDown = true, IsRightClick = true },
+                new MouseEvent { Timestamp = at.AddMilliseconds(BackKeyMs), IsMouseDown = false, IsRightClick = true },
             };
         }
 
@@ -89,14 +114,49 @@ namespace Garden
             public bool IsRightClick { get; set; }
         }
 
-        // The one place a name becomes events to send. A name the script does
-        // not have is an error, never "nothing happens".
-        private List<MouseEvent> LoadAction(string script, string actionName)
+        // The one place a name, and the numbers given with it, become events to
+        // send. The numbers are the part of its path the action does not know
+        // itself. A recording knows all of it: no numbers plays it where it was
+        // recorded, and a place (x y) puts its first touch there. A tap knows
+        // only how long it presses, so it needs its place. A touch knows
+        // nothing, so its whole path is given. A name the script does not have
+        // is an error, never "nothing happens".
+        private List<MouseEvent> LoadAction(string script, string actionName, IReadOnlyList<int> numbers)
         {
-            if (IsBuiltIn(actionName))
+            if (actionName == Touch)
             {
-                return BuiltIn(actionName);
+                var path = TouchEvents(numbers);
+                int w = InputManager.PhoneWidth;
+                int h = InputManager.PhoneHeight;
+                if (path.Any(e => e.X < 0 || e.X >= w || e.Y < 0 || e.Y >= h))
+                {
+                    throw new InvalidOperationException($"a touch stays on the screen ({w}x{h})");
+                }
+                return path;
             }
+            if (actionName == Tap)
+            {
+                if (numbers.Count != 2)
+                {
+                    throw new InvalidOperationException("tap needs a place: queueActionAt(\"tap\", image)");
+                }
+                return TouchEvents(new[] { numbers[0], numbers[1], TapPressMs, numbers[0], numbers[1] });
+            }
+            if (numbers.Count != 0 && numbers.Count != 2)
+            {
+                throw new InvalidOperationException($"{actionName} takes a place (x y) or nothing, not {numbers.Count} numbers");
+            }
+            List<MouseEvent> events = actionName == Back ? BackKey() : Recorded(script, actionName);
+            if (numbers.Count == 2)
+            {
+                MoveTo(events, numbers[0], numbers[1]);
+            }
+            return events;
+        }
+
+        // A recording's events, read from its file in the script's actions folder.
+        private List<MouseEvent> Recorded(string script, string actionName)
+        {
             string filePath = Path.Combine(_scripts.ActionDir(script), $"{actionName}.json");
 
             if (!File.Exists(filePath))
@@ -145,8 +205,9 @@ namespace Garden
                     .OrderBy(n => n)
                     .ToList()
                 : new List<string?>();
-            Console.WriteLine($"\nActions of {script} ({files.Count + 2}):");
+            Console.WriteLine($"\nActions of {script} ({files.Count + 3}):");
             Console.WriteLine("==========================================");
+            Console.WriteLine($"  {Touch}  (comes with the engine)");
             Console.WriteLine($"  {Tap}    (comes with the engine)");
             Console.WriteLine($"  {Back}   (comes with the engine)");
             foreach (var name in files) { Console.WriteLine($"  {name}"); }
@@ -167,20 +228,9 @@ namespace Garden
             }
         }
 
-        public void QueueReplay(string script, string actionName)
+        public void QueueReplay(string script, string actionName, IReadOnlyList<int> numbers)
         {
-            if (actionName == Tap)
-            {
-                throw new InvalidOperationException("tap needs a place: queueActionAt(\"tap\", image)");
-            }
-            var events = LoadAction(script, actionName);
-
-            Logger.Info($"Queueing {events.Count} events for replay");
-            events[0].IsFirstInBatch = true;
-            foreach (var evt in events)
-            {
-                _actionQueue.Enqueue(evt);
-            }
+            Queue(LoadAction(script, actionName, numbers));
         }
 
         public void QueueWait(int ms)
@@ -188,29 +238,27 @@ namespace Garden
             _actionQueue.Enqueue(new MouseEvent { WaitMs = ms });
         }
 
-        public void QueueReplayWithOffset(string script, string actionName, int roiCenterX, int roiCenterY)
+        // An action's events, moved so the first of them is at a place.
+        private static void MoveTo(List<MouseEvent> events, int x, int y)
         {
-            var events = LoadAction(script, actionName);
-
-            var firstEvent = events[0];
-            int offsetX = roiCenterX - firstEvent.X;
-            int offsetY = roiCenterY - firstEvent.Y;
-
-            Logger.Info($"Queueing {events.Count} events based on ROI center ({roiCenterX}, {roiCenterY}), offset ({offsetX}, {offsetY})");
-
+            int offsetX = x - events[0].X;
+            int offsetY = y - events[0].Y;
+            Logger.Info($"Moving {events.Count} events to ({x}, {y}), offset ({offsetX}, {offsetY})");
             foreach (var evt in events)
             {
-                var modifiedEvent = new MouseEvent
-                {
-                    Timestamp = evt.Timestamp,
-                    X = evt.X + offsetX,
-                    Y = evt.Y + offsetY,
-                    IsMouseDown = evt.IsMouseDown,
-                    IsMouseMove = evt.IsMouseMove,
-                    IsRightClick = evt.IsRightClick,     // a key has no place: it is the same key anywhere
-                    IsFirstInBatch = evt == events[0]
-                };
-                _actionQueue.Enqueue(modifiedEvent);
+                evt.X += offsetX;
+                evt.Y += offsetY;
+            }
+        }
+
+        // The one place an action's events are put on the queue.
+        private void Queue(List<MouseEvent> events)
+        {
+            Logger.Info($"Queueing {events.Count} events");
+            events[0].IsFirstInBatch = true;
+            foreach (var evt in events)
+            {
+                _actionQueue.Enqueue(evt);
             }
         }
 

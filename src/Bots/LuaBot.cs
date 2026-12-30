@@ -525,7 +525,7 @@ namespace Garden.Bots
         private void QueueActionAtPoint(string script, string actionName, int x, int y)
         {
             if (!_enabled && !_evaluating) { return; }
-            _actionPlayer.QueueReplayWithOffset(script, actionName, x, y);
+            _actionPlayer.QueueReplay(script, actionName, new[] { x, y });
             WaitForActions();
         }
 
@@ -544,7 +544,7 @@ namespace Garden.Bots
             if (!_enabled && !_evaluating) { return; }
             if (roiName == null)
             {
-                _actionPlayer.QueueReplay(script, actionName);
+                _actionPlayer.QueueReplay(script, actionName, Array.Empty<int>());
             }
             else
             {
@@ -555,7 +555,7 @@ namespace Garden.Bots
                     return;
                 }
 
-                _actionPlayer.QueueReplayWithOffset(script, actionName, roiInfo.ClickPoint.X, roiInfo.ClickPoint.Y);
+                _actionPlayer.QueueReplay(script, actionName, new[] { roiInfo.ClickPoint.X, roiInfo.ClickPoint.Y });
             }
 
             WaitForActions();

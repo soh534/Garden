@@ -134,7 +134,8 @@ name.
 | `action record [path] <name> from <time> to <time>` | The same from what was already done on the mirror window: the inputs the video ring kept from one time to the other (see [Video ring](#video-ring)) |
 | `action reset` | Clear the current recording buffer |
 | `action stop` | Stop recording and save |
-| `action replay <name>` | Replay a saved action |
+| `action replay <name> [<x> <y>]` | Replay an action where it was recorded, or with its first touch at the place given (phone pixels) |
+| `action replay touch <x> <y> <ms> <x> <y> [<ms> <x> <y> ...]` | A touch without a recording: down at the first place, at each next one after its time, up at the last |
 | `action list` | List the working script's actions |
 | `action remove <name>` | Delete an action |
 | `image save <file.png>` | Save a screenshot of the current frame |
@@ -174,6 +175,22 @@ An action is what a person does on the mirror window. Leave the time out and
 with `from <time> to <time>` and it takes what was done in that stretch from
 the video ring's input log, at once. The same inputs make the same action
 either way.
+
+`action replay <name>` plays an action, and the numbers after the name are the
+part of its path the action does not know itself, in the phone's own pixels. A
+recording knows all of it: with no numbers it plays where it was recorded, and
+with `<x> <y>` its first touch is at that place. `tap` knows only how long it
+presses, so it needs its place: `action replay tap 540 1200`. `touch` knows
+nothing, so its whole path is given, with the time in milliseconds from each
+place to the next:
+
+| | |
+|---|---|
+| `action replay touch 540 1200 800 540 1200` | a press of 0.8 s at one place |
+| `action replay touch 540 1800 1500 540 800` | a drag up the screen in 1.5 s |
+| `action replay touch 540 1800 1500 540 800 300 540 800` | the same, resting 0.3 s before the finger lifts |
+
+A touch whose path leaves the screen is refused and nothing is sent.
 
 ### From another program
 
@@ -258,9 +275,11 @@ script does not have stops the task with an error naming the script line and
 the name; it never reads as "not visible". A typo or a misplaced file is seen
 the first time it is reached.
 
-**Two actions come with the engine** and need no recording, in every script:
-`tap` (a short press; use it with a place, `queueActionAt("tap", roi)`) and
-`back` (the Android BACK key). A recording cannot take either name. Which scripts exist is answered by looking in the folder: there is no
+**Three actions come with the engine** and need no recording: `tap` (a short
+press; in a script, use it with a place, `queueActionAt("tap", roi)`), `back`
+(the Android BACK key) and `touch` (a press or a drag given in numbers on the
+console, see [Without the mouse](#without-the-mouse)). A recording cannot take
+any of these names. Which scripts exist is answered by looking in the folder: there is no
 list to edit, and a folder added or removed while the engine runs is picked up.
 
 **The phone script.** The script called `phone` owns the phone's own screens.

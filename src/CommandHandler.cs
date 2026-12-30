@@ -115,7 +115,7 @@ namespace Garden
                             _actionRecorder.StopRecording();
                             break;
                         case "replay":
-                            HandleRunActionCommand(command);
+                            HandleRunActionCommand(parts);
                             break;
                         case "list":
                             if (Working(out string listed)) { _actionPlayer.ListActions(listed); }
@@ -390,7 +390,11 @@ namespace Garden
             Console.WriteLine("                                written as its line in <segment>.inputs writes it");
             Console.WriteLine("  action reset                - Clear recorded events (stay recording)");
             Console.WriteLine("  action stop                 - Stop recording and save");
-            Console.WriteLine("  action replay <name>        - Replay an action");
+            Console.WriteLine("  action replay <name> [<x> <y>]");
+            Console.WriteLine("                              - Replay an action; with a place, its first touch is there (phone pixels)");
+            Console.WriteLine("  action replay touch <x> <y> <ms> <x> <y> [<ms> <x> <y> ...]");
+            Console.WriteLine("                              - A touch without a recording: down at the first place, at each next");
+            Console.WriteLine("                                one after its time, up at the last");
             Console.WriteLine("  action list                 - List the working script's actions");
             Console.WriteLine("  action remove <name>        - Remove an action");
             Console.WriteLine("  roi record <name>           - Record an ROI and save it as <name>");
@@ -449,25 +453,32 @@ namespace Garden
             }
         }
 
-        private void HandleRunActionCommand(string command)
+        // The name, then whatever numbers follow it: none replays an action
+        // where it was recorded, a place (x y, the phone's own pixels) puts its
+        // first touch there, and `touch` takes its whole path. What the numbers
+        // mean for an action is the player's to say.
+        private void HandleRunActionCommand(string[] parts)
         {
-            var parts = command.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length == 3)
+            var rest = parts.Skip(2).ToList();
+            if (rest.Count == 0)
             {
-                string name = parts[2].Trim();
-                if (!Working(out string script)) { return; }
-                try
-                {
-                    _actionPlayer.QueueReplay(script, name);
-                }
-                catch (InvalidOperationException ex)
-                {
-                    Console.WriteLine(ex.Message);
-                }
+                Console.WriteLine("Usage: action replay <name>  |  action replay <name> <x> <y>  |  action replay touch <x> <y> <ms> <x> <y> [<ms> <x> <y> ...]");
+                return;
             }
-            else
+            if (!Working(out string script)) { return; }
+            try
             {
-                Logger.Info("Usage: action replay filename");
+                int named = 1;
+                int[] numbers;
+                while (!Numbers(rest, named, rest.Count - named, out numbers))
+                {
+                    named++;
+                }
+                _actionPlayer.QueueReplay(script, string.Join(' ', rest.Take(named)), numbers);
+            }
+            catch (InvalidOperationException ex)
+            {
+                Console.WriteLine(ex.Message);
             }
         }
 
